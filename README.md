@@ -67,8 +67,8 @@ python gpj2cmake.py default.gpj --split -o CMakeLists.txt
 | `{pass=COMPILE}` / `{pass=LINK}` option  | compile-only / link-only option                        |
 | `:sourceDir` / `:sourceDirNonRelative`   | source search path (next to the .gpj first)            |
 | `:optionsFile=file`                      | read in place (indented lines = options, others = linker files) |
-| `macro X=...`, `:macro=X=...`, `$X` `${X}` `$(X)` | expanded; unknown macros become CMake cache variables (default `$ENV{X}`) |
-| `${%expand_path(p)}`, `${%option_value(-opt)}` | expanded at conversion time                      |
+| `macro X=...`, `:macro=X=...`, `$X` `${X}` `$(X)` | expanded where used (a macro may refer to one defined below it); unknown macros become CMake cache variables (default `$ENV{X}`) |
+| `${%expand_path(p)}`, `%expand_path(p)`, `${%option_value(-opt)}` | expanded at conversion time (relative to the Top Project) |
 | `defineConfig(Debug dbg debug.gpc)`      | first config (or `--config`) applied: its `.gpc` options and macros, `__CURRCFG` |
 | `{...}` conditions: `isdefined`, `isundefined`, `istarget`, `streq`, `strprefix`, `config()`, `! && \|\|`, `== != < > <= >=` | evaluated at conversion time (`-m NAME=VALUE`) |
 | `{comment}` / `{nobuild}`                | line dropped                                           |
@@ -86,10 +86,43 @@ Assembly files (`.s`, `.arm`, `.ppc`, `.850`, `.cppasm`, ...) are compiled with
 Use `--asm-language ASM` if your toolchain has CMake ASM support. `.C` is C++
 unless the macro `GHS_IGNORE_CAPS_FOR_C_FILE_EXT=1` is set, as in gbuild.
 
+## Macros from your toolchain file, the environment and PATH
+
+Paths such as `$GHS_RTOS_BASE/bsp/kernel` must be known while converting, or
+the files under them can't be found. Besides `-m NAME=VALUE`, macros come from:
+
+1. `--toolchain my-ghs.cmake` (or `$CMAKE_TOOLCHAIN_FILE`): every `set(NAME value)`
+   in the file. `GHS_TOOLS_DIR` also comes from the folder of `CMAKE_C_COMPILER`, and
+   `GHS_RTOS_BASE` from `GHS_OS_DIR` (the variable CMake's own Green Hills support uses).
+2. environment variables of the same name
+3. `GHS_TOOLS_DIR` = the folder of `gbuild` on `PATH`, as gbuild defines it
+
+Macros defined in the `.gpj` files and `-m` win over these. Paths outside your
+project that came from these sources are written as `${NAME}` (for example
+`${GHS_RTOS_BASE}/bsp/kernel/k.c`), with an `if(NOT DEFINED NAME)` fallback, so
+the same toolchain file decides them when CMake runs:
+
+```cmake
+# my-ghs.cmake
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_C_COMPILER   C:/ghs/comp_201914/ccintppc.exe)
+set(CMAKE_CXX_COMPILER C:/ghs/comp_201914/cxintppc.exe)
+set(GHS_RTOS_BASE      C:/ghs/int178)
+```
+
+```
+python gpj2cmake.py default.gpj -o CMakeLists.txt --toolchain my-ghs.cmake
+cmake -G Ninja -B build --toolchain my-ghs.cmake
+```
+
+The toolchain file is read, not run: `set()` commands are taken in order and
+`if()` blocks are not evaluated (a warning says so).
+
 ## Options
 
 ```
 -m NAME=VALUE        define a gbuild macro (for $NAME and #if), repeatable
+--toolchain FILE     CMake toolchain file whose set() variables define macros (see above)
 --config NAME        build configuration (defineConfig long or short name; default: the first)
 --namespace ghs      alias namespace / common target name
 --prefix P_          prefix every target name (avoid clashes with your project)

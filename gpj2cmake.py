@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -133,6 +133,91 @@ def resolve_path(p: str, base: str) -> str:
     return norm(posixpath.join(base, p))
 
 
+def read_cmake_vars(path: str) -> tuple[dict, list]:
+    """The variables a CMake toolchain file sets, by reading its set()
+    commands in order (${VAR}, $ENV{VAR} and CMAKE_CURRENT_LIST_DIR are
+    expanded). Control flow is not evaluated: notes says what was skipped."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    here = norm(os.path.dirname(os.path.abspath(path)))
+    vars_ = {"CMAKE_CURRENT_LIST_DIR": here, "CMAKE_CURRENT_LIST_FILE": norm(os.path.abspath(path))}
+    out, notes = {}, []
+    text = re.sub(r"#\[(=*)\[.*?\]\1\]", "", text, flags=re.S)      # bracket comments
+    i, n = 0, len(text)
+
+    def expand(v):
+        for _ in range(10):
+            new = re.sub(r"\$ENV\{(\w+)\}", lambda m: os.environ.get(m.group(1), ""), v)
+            new = re.sub(r"\$\{(\w+)\}", lambda m: vars_.get(m.group(1), ""), new)
+            if new == v:
+                break
+            v = new
+        return v
+
+    while i < n:
+        m = re.compile(r'#[^\n]*|"(?:[^"\\]|\\.)*"|([A-Za-z_]\w*)\s*\(').search(text, i)
+        if not m:
+            break
+        i = m.end()
+        if not m.group(1):
+            continue
+        cmd = m.group(1).lower()
+        args, cur, depth = [], None, 0
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                j = i + 1
+                buf = []
+                while j < n and text[j] != '"':
+                    if text[j] == "\\" and j + 1 < n:
+                        buf.append({"n": "\n", "t": "\t", '"': '"', "\\": "\\"}.get(text[j + 1],
+                                                                                text[j + 1]))
+                        j += 2
+                        continue
+                    buf.append(text[j]); j += 1
+                args.append(("".join(buf), True)); i = j + 1
+                continue
+            if ch == "#":
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    i += 1
+                    break
+                depth -= 1
+            if ch.isspace() or ch in "()":
+                i += 1
+                continue
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in '()"#':
+                j += 1
+            args.append((text[i:j], False)); i = j
+        if cmd == "set" and args:
+            name = expand(args[0][0])
+            vals = [a for a in args[1:]]
+            for kw in ("PARENT_SCOPE",):
+                vals = [a for a in vals if not (not a[1] and a[0] == kw)]
+            for k, a in enumerate(vals):
+                if not a[1] and a[0] == "CACHE":
+                    vals = vals[:k]
+                    break
+            value = ";".join(expand(a[0]) for a in vals)
+            m2 = re.fullmatch(r"ENV\{(\w+)\}", name)
+            if m2:
+                name = m2.group(1)
+            vars_[name] = value
+            out[name] = value
+        elif cmd in ("if", "elseif", "else", "foreach", "while", "function", "macro"):
+            if "control flow" not in notes:
+                notes.append("control flow")
+        elif cmd == "include":
+            notes.append("include(" + " ".join(a[0] for a in args) + ")")
+    return out, notes
+
+
 def show_macros(s: str) -> str:
     """An internal path with unresolved macros, as the user wrote it ($NAME)."""
     return re.sub(SENT + r"(\w+)" + SENT, r"$\1", s)
@@ -179,10 +264,23 @@ def tokenize(s: str) -> list[str]:
 
 
 MACRO_RE = re.compile(r"\$(?:\{(\w+)\}|\((\w+)\)|(\w+))")
-FUNC_RE = re.compile(r"\$\{%(\w+)\(([^()]*)\)\}")   # ${%expand_path(..)}, ${%option_value(..)}
+# ${%expand_path(..)} / ${%option_value(..)}, and the same without ${ } as some trees write it
+FUNC_RE = re.compile(r"\$\{%(\w+)\(([^()]*)\)\}|%(expand_path|option_value)\(([^()]*)\)")
+
+
+# Absolute paths that came from the toolchain file, the environment or PATH:
+# written back as ${NAME} so CMake decides them when it runs. Set by Emitter.
+VAR_PATHS: list = []   # (compiled regex, NAME), longest value first
+
+
+def to_vars(s: str) -> str:
+    for rx, name in VAR_PATHS:
+        s = rx.sub(lambda m: SENT + name + SENT, s)
+    return s
 
 
 def cm_escape(s: str) -> str:
+    s = to_vars(s)
     s = s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace(";", "\\;")
     return re.sub(SENT + r"(\w+)" + SENT, r"${\1}", s)
 
@@ -304,7 +402,11 @@ class Converter:
         self.select_skipped = 0
         self.pending_refs: list[tuple] = []
         self._file_index: dict[str, dict] = {}
-        self.autodetected: dict[str, str] = {}
+        # gbuild macros from outside the .gpj files: name -> (value, source, cmake default)
+        self.toolchain: dict[str, tuple] = {}
+        self.detected: dict[str, tuple] = {}
+        self.used_ext: dict[str, tuple] = {}
+        self._expanding: set[str] = set()
         self._noted: set[str] = set()
 
     # ---- diagnostics
@@ -314,7 +416,8 @@ class Converter:
     # ---- macros
     def expand(self, s: str, macros: dict, loc: str) -> str:
         def func(m):
-            name, arg = m.group(1), self.expand(m.group(2), macros, loc).strip().strip('"')
+            name = m.group(1) or m.group(3)
+            arg = self.expand(m.group(2) if m.group(1) else m.group(4), macros, loc).strip().strip('"')
             if name == "expand_path":   # relative to the Top Project's folder
                 return resolve_path(arg, self.top_dir)
             if name == "option_value":
@@ -330,16 +433,45 @@ class Converter:
         def rep(m):
             name = m.group(1) or m.group(2) or m.group(3)
             if name in macros:
-                return macros[name]
+                return self.macro_text(name, macros, loc)
+            ext = self.ext_lookup(name)
+            if ext is not None:
+                self.used_ext.setdefault(name, ext)
+                # a path is needed now to find files; the output gets ${NAME} back
+                v = ext[0].replace("\\", "/")
+                return v if is_abs(v) else SENT + name + SENT
             self.unresolved.setdefault(name, loc)
             return SENT + name + SENT
         return MACRO_RE.sub(rep, s)
 
+    def ext_lookup(self, name: str):
+        """A macro from outside the .gpj files: the toolchain file, then the
+        environment, then what was found on PATH. (value, source, cmake default)."""
+        if name in self.toolchain:
+            return self.toolchain[name]
+        if self.use_env and name in os.environ:
+            return (os.environ[name], "environment", f"$ENV{{{name}}}")
+        return self.detected.get(name)
+
+    def macro_text(self, name: str, macros: dict, loc: str) -> str:
+        """A macro's value, expanded now: gbuild expands a macro where it is
+        used, so 'macro A=${B}/x' may come before 'macro B=...'."""
+        if name in self._expanding:
+            self.note_once("cycle:" + name, loc, f"macro {name} refers to itself; left unexpanded")
+            self.unresolved.setdefault(name, loc)
+            return SENT + name + SENT
+        self._expanding.add(name)
+        try:
+            return self.expand(macros[name], macros, loc)
+        finally:
+            self._expanding.discard(name)
+
     def macro_value(self, name: str, macros: dict):
         if name in macros:
-            return macros[name]
-        if self.use_env and name in os.environ:
-            return os.environ[name]
+            return self.macro_text(name, macros, "condition")
+        ext = self.ext_lookup(name)
+        if ext is not None:
+            return ext[0]
         raise Unknown(name)
 
     # ---- conditionals:  #if expr   and   {isdefined(X)} line prefixes
@@ -378,7 +510,7 @@ class Converter:
             return toks[i - 1]
 
         def defined(name):
-            return name in macros or (self.use_env and name in os.environ)
+            return name in macros or self.ext_lookup(name) is not None
 
         def name_of(t):          # a macro NAME argument
             return t[1:-1] if t.startswith('"') else t.lstrip("$").strip("{}()")
@@ -549,6 +681,19 @@ class Converter:
         except OSError as e:
             raise SystemExit(f"error: cannot read {path}: {e}")
         rel = os.path.relpath(path).replace(os.sep, "/")
+        # A macro may be used above the line that defines it (gbuild reads the
+        # header first): know this file's plain 'macro X=...' lines up front.
+        for line in lines:
+            if line[:1] in (" ", "\t"):
+                continue
+            fm = re.match(r"macro\s+(\w+)\s*=\s*(.*)$", strip_comment(line).strip())
+            if fm and fm.group(1) not in macros:
+                v = fm.group(2).strip()
+                if len(v) >= 2 and v[0] == v[-1] == '"':
+                    v = v[1:-1]
+                macros[fm.group(1)] = v
+            if re.fullmatch(r"\[[^\]]+\]", line.strip()):
+                break                                   # end of the header
         header_type, header_tokens, entries = None, [], []
         cfg_tokens: list = []   # from the build configuration file, applied first
         conds: list[list] = []  # [active, taken, parent_active]
@@ -621,7 +766,7 @@ class Converter:
                     val = m.group(2).strip()
                     if len(val) >= 2 and val[0] == val[-1] == '"':
                         val = val[1:-1]
-                    macros[m.group(1)] = self.expand(val, macros, loc)
+                    macros[m.group(1)] = val      # expanded where it is used
                     continue
                 m = re.match(r"import\s+(.+)$", s)
                 if m:
@@ -910,9 +1055,7 @@ class Converter:
         if gb:
             tools = norm(os.path.dirname(os.path.abspath(gb)))
             for name in ("GHS_TOOLS_DIR", "__TOOLS_DIR__"):
-                if name not in self.cli_macros and not (self.use_env and name in os.environ):
-                    self.cli_macros[name] = tools
-                    self.autodetected[name] = tools
+                self.detected.setdefault(name, (tools, "gbuild on PATH", tools))
         self.walk(top, None, Opts(), None, Directives(), None, dict(self.cli_macros),
                   is_root=True, loc=os.path.relpath(top).replace(os.sep, "/"))
         while self.pending_refs:
@@ -974,6 +1117,35 @@ class Converter:
                 if h not in hits:
                     hits.append(h)
         return hits
+
+    def load_toolchain(self, path: str):
+        """Every set() in a CMake toolchain file becomes a gbuild macro. Also
+        GHS_TOOLS_DIR from CMAKE_C_COMPILER and GHS_RTOS_BASE from GHS_OS_DIR
+        (the variable CMake's own Green Hills support uses), unless set."""
+        vals, notes = read_cmake_vars(path)
+        src = f"toolchain {os.path.basename(path)}"
+        for k, v in vals.items():
+            self.toolchain[k] = (v, src, v)
+        cc = vals.get("CMAKE_C_COMPILER") or vals.get("CMAKE_CXX_COMPILER")
+        if cc:
+            exe = cc if is_abs(cc.replace("\\", "/")) else shutil.which(cc)
+            if exe:
+                tools = norm(os.path.dirname(exe))
+                lang = "C" if vals.get("CMAKE_C_COMPILER") else "CXX"
+                for name in ("GHS_TOOLS_DIR", "__TOOLS_DIR__"):
+                    self.toolchain.setdefault(
+                        name, (tools, f"{src}, folder of CMAKE_{lang}_COMPILER",
+                               f"@DIR:CMAKE_{lang}_COMPILER"))
+        if "GHS_OS_DIR" in vals:
+            self.toolchain.setdefault("GHS_RTOS_BASE", (vals["GHS_OS_DIR"], f"{src}, GHS_OS_DIR",
+                                                        "${GHS_OS_DIR}"))
+        for note in notes:
+            if note == "control flow":
+                self.warn(path, "the toolchain file has if()/foreach() blocks; every set() was "
+                                "read in order, whatever the conditions")
+            else:
+                self.warn(path, f"{note} in the toolchain file is not followed; pass the "
+                                "included file with another --toolchain")
 
     def default_select_exts(self) -> list[str]:
         """[Select One] without :select: the assembly file for this target, else C."""
@@ -1261,10 +1433,24 @@ class Emitter:
         self.project_name = project_name
         self.common = f"{ns}_common"
         self.lines: list[str] = []
+        # paths outside the project tree that came from the toolchain/env/PATH
+        VAR_PATHS.clear()
+        flags = re.I if os.name == "nt" else 0
+        top = conv.top_dir.lower() if flags else conv.top_dir
+        pairs = []
+        for name, (value, _, _) in conv.used_ext.items():
+            v = norm(value.replace("\\", "/"))
+            vv = v.lower() if flags else v
+            if is_abs(v) and len(v) > 3 and not (vv == top or vv.startswith(top + "/")):
+                pairs.append((v, name))
+        for v, name in sorted(pairs, key=lambda x: -len(x[0])):
+            VAR_PATHS.append((re.compile(re.escape(v) + r"(?=[/\\\s\"';=,]|$)", flags), name))
 
     def p(self, path: str) -> str:
         if path.startswith(SENT) or self.absolute:
             return cm_str(path)
+        if not self.in_project(path) and to_vars(path) != path:
+            return cm_str(path)          # ${NAME}/... from the toolchain file
         try:
             rel = os.path.relpath(path, self.outdir).replace("\\", "/")
         except ValueError:  # different drive
@@ -1303,6 +1489,11 @@ class Emitter:
 
     GENERATED = "# Generated by gpj2cmake"
 
+    def in_project(self, path: str) -> bool:
+        top = self.c.top_dir
+        a, b = (path.lower(), top.lower()) if os.name == "nt" else (path, top)
+        return a == b or a.startswith(b + "/")
+
     def rel(self, path: str) -> str:
         try:
             return os.path.relpath(path, self.outdir).replace("\\", "/")
@@ -1332,6 +1523,20 @@ class Emitter:
             for lang in self.languages():
                 self.w(f"enable_language({lang})")
         self.w()
+
+        if c.used_ext:
+            self.w("# gbuild macros taken from outside the .gpj files when converting. Paths")
+            self.w("# under them are written as ${NAME}; set them in your toolchain file or with -D.")
+            for name, (value, src, default) in c.used_ext.items():
+                self.w(f"if(NOT DEFINED {name})")
+                if default.startswith("@DIR:"):
+                    var = default[5:]
+                    self.w(f'  get_filename_component({name} "${{{var}}}" DIRECTORY)')
+                else:
+                    dv = default if default.startswith("$") else default.replace("\\", "/").replace('"', '\\"')
+                    self.w(f'  set({name} "{dv}" CACHE STRING "gbuild macro ${name} ({src})")')
+                self.w("endif()")
+            self.w()
 
         if c.unresolved:
             self.w("# gbuild macros that were not defined in the .gpj files or with -m.")
@@ -1665,6 +1870,9 @@ def main(argv=None) -> int:
                          "(default: CMakeLists.txt in the current directory)")
     ap.add_argument("-m", "--macro", action="append", default=[], metavar="NAME=VALUE",
                     help="define a gbuild macro (for $NAME and #if); repeatable")
+    ap.add_argument("--toolchain", action="append", default=[], metavar="FILE",
+                    help="CMake toolchain file whose set() variables define gbuild macros "
+                         "(repeatable; default: $CMAKE_TOOLCHAIN_FILE if set)")
     ap.add_argument("--config", metavar="NAME",
                     help="build configuration to use, by defineConfig descriptive or short name "
                          "(default: the first one, like gbuild)")
@@ -1707,6 +1915,14 @@ def main(argv=None) -> int:
         macros[k] = v if _ else "1"
 
     conv = Converter(macros, use_env=not a.no_env)
+    toolchains = a.toolchain
+    if not toolchains and not a.no_env and os.environ.get("CMAKE_TOOLCHAIN_FILE"):
+        toolchains = [os.environ["CMAKE_TOOLCHAIN_FILE"]]
+    for tc in toolchains:
+        if not os.path.isfile(tc):
+            print(f"error: toolchain file {tc} not found", file=sys.stderr)
+            return 1
+        conv.load_toolchain(tc)
     conv.prefix = a.prefix
     conv.want_config = a.config
     conv.run(a.gpj)
@@ -1750,8 +1966,8 @@ def main(argv=None) -> int:
         print(f"gpj2cmake: {len(conv.gpj_files)} .gpj files -> {len(libs)} libraries, "
               f"{len(progs)} programs, "
               f"{sum(len(t.sources) for t in conv.targets.values())} sources -> {a.output}", file=err)
-        for name, val in conv.autodetected.items():
-            print(f"  {name}={val}  (folder of gbuild on PATH, as gbuild defines it)", file=err)
+        for name, (val, src, _) in conv.used_ext.items():
+            print(f"  ${name} = {val}  (from {src})", file=err)
         if conv.unresolved:
             print(f"  unresolved macros (now CMake variables): {', '.join(conv.unresolved)}", file=err)
             for name, where in conv.unresolved.items():

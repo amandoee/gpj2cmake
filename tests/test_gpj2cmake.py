@@ -531,6 +531,94 @@ def test_source_dir_search(tmp):
     print("ok  :sourceDir inheritance and not-found hints")
 
 
+def test_toolchain_macros(tmp):
+    """Macros from a CMake toolchain file, the environment and gbuild on PATH:
+    used to find files now, written back as ${NAME} in the output."""
+    root = os.path.join(tmp, "tc")
+    ghs = os.path.join(root, "ghs")                 # outside the project tree
+    proj = os.path.join(root, "proj")
+    write(ghs, "int178/bsp/kernel/INTEGRITY_BSP.gpj", "#!gbuild\n[Library]\nk.c\n")
+    write(ghs, "int178/bsp/kernel/k.c", "")
+    write(ghs, "comp/ccintppc.exe", "")
+    write(ghs, "bin/gbuild.bat", "@echo off\n")
+    write(proj, "default.gpj", """
+        #!gbuild
+        [Project]
+         :sourceDirNonRelative=$GHS_RTOS_BASE/bsp/kernel
+         -I$GHS_TOOLS_DIR/include
+         -I$TOP/inc
+         -DBOARD=$BOARD
+        bsp.gpj
+        """)
+    write(proj, "bsp.gpj", "#!gbuild\n[Subproject]\nINTEGRITY_BSP.gpj\n")
+    write(proj, "inc/x.h", "")
+    g = ghs.replace(os.sep, "/")
+    write(root, "toolchain.cmake", f"""
+        # INTEGRITY-178 toolchain
+        set(GHS_ROOT "{g}")
+        set(CMAKE_C_COMPILER "${{GHS_ROOT}}/comp/ccintppc.exe")
+        set(GHS_OS_DIR ${{GHS_ROOT}}/int178 CACHE PATH "INTEGRITY folder")
+        set(BOARD "sim800")
+        """)
+    env = dict(os.environ, TOP=proj.replace(os.sep, "/"),
+               PATH=os.path.join(ghs, "bin") + os.pathsep + os.environ.get("PATH", ""))
+    env.pop("CMAKE_TOOLCHAIN_FILE", None)
+    out = os.path.join(proj, "out", "CMakeLists.txt")
+    r = subprocess.run([sys.executable, TOOL, os.path.join(proj, "default.gpj"), "-o", out,
+                        "--toolchain", os.path.join(root, "toolchain.cmake")],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    with open(out) as f:
+        text = f.read()
+    err = r.stderr
+    assert "not found" not in err and "unresolved" not in err, err
+    assert "$GHS_RTOS_BASE = " in err and "GHS_OS_DIR" in err, err
+    for want in ('"${GHS_RTOS_BASE}/bsp/kernel/k.c"',            # file found via the toolchain
+                 '"${GHS_TOOLS_DIR}/include"',                   # from CMAKE_C_COMPILER
+                 '"${CMAKE_CURRENT_LIST_DIR}/../inc"',           # $TOP is the project: relative
+                 '"BOARD=${BOARD}"',                             # non-path value stays a variable
+                 'get_filename_component(GHS_TOOLS_DIR "${CMAKE_C_COMPILER}" DIRECTORY)',
+                 'set(GHS_RTOS_BASE "${GHS_OS_DIR}" CACHE STRING',
+                 'set(BOARD "sim800" CACHE STRING'):
+        assert want in text, want + "\n---\n" + text
+    assert g not in text, text                                   # no baked install paths
+
+    # without a toolchain file, gbuild on PATH still gives GHS_TOOLS_DIR
+    r = subprocess.run([sys.executable, TOOL, os.path.join(proj, "default.gpj"), "-o", out,
+                        "-m", f"GHS_RTOS_BASE={g}/int178", "-m", "BOARD=x"],
+                       capture_output=True, text=True, env=env)
+    with open(out) as f:
+        text = f.read()
+    assert "gbuild on PATH" in r.stderr and '"${GHS_TOOLS_DIR}/include"' in text, r.stderr + text
+    print("ok  macros from a toolchain file, the environment and PATH")
+
+
+def test_macro_order(tmp):
+    """A macro used above its definition, and %expand_path() without ${ }
+    (as INTEGRITY trees write it)."""
+    root = os.path.join(tmp, "order")
+    write(root, "default.gpj", """
+        #!gbuild
+        macro GHS_RTOS=${TOP}/bsp
+        macro TOP=%expand_path(.)
+        macro LOOP=$LOOP/x
+        [Project]
+         -I$GHS_RTOS/include
+         :sourceDirNonRelative=$GHS_RTOS/kernel
+        bsp/bsp.gpj
+        """)
+    write(root, "bsp/bsp.gpj", "#!gbuild\n[Subproject]\nINTEGRITY_BSP.gpj\n -DL=$LOOP\n")
+    write(root, "bsp/kernel/INTEGRITY_BSP.gpj", "#!gbuild\n[Library]\nk.c\n")
+    write(root, "bsp/kernel/k.c", "")
+    text, err = convert(os.path.join(root, "default.gpj"), os.path.join(root, "out", "CMakeLists.txt"),
+                        "--no-env")
+    assert '"${CMAKE_CURRENT_LIST_DIR}/../bsp/include"' in text, text
+    assert "bsp/kernel/k.c" in text and "not found" not in err, err
+    assert "TOP" not in err.split("unresolved", 1)[-1] or "unresolved" not in err, err
+    assert "macro LOOP refers to itself" in err, err
+    print("ok  macros used before their definition, bare %expand_path()")
+
+
 def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
@@ -627,6 +715,8 @@ if __name__ == "__main__":
         test_ghs_text(tmp)
         test_manual_constructs(tmp)
         test_source_dir_search(tmp)
+        test_toolchain_macros(tmp)
+        test_macro_order(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:
