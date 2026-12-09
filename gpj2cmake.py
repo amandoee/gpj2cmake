@@ -29,7 +29,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -183,6 +183,7 @@ class Entry:
     tokens: list
     lineno: int
     macros: dict
+    optional: bool = False   # {optional}: skip quietly if the file does not exist
 
 
 @dataclass
@@ -235,6 +236,10 @@ class Converter:
         self._names: set[str] = set()
         self.prefix = ""
         self.top_dir = ""
+        self.settings: dict[str, str] = {}      # top-level key=value lines (not translated)
+        self.imported: list[str] = []           # names from 'import' lines
+        self.optional_missing: list[str] = []   # {optional} entries whose file is absent
+        self._unknown_quals: dict[str, int] = {}
 
     # ---- diagnostics
     def warn(self, loc: str, msg: str):
@@ -354,7 +359,11 @@ class Converter:
             except Unknown as e:
                 self.warn(loc, f"cannot evaluate {{{cond}}} (unknown macro {e}); treated as false")
                 return False
-        self.warn(loc, f"unsupported line condition {{{cond}}}; line kept")
+        key = re.split(r"[(=\s]", body, maxsplit=1)[0]
+        if key not in self._unknown_quals:
+            self.warn(loc, f"unsupported line qualifier {{{cond}}}; line kept "
+                           f"(further uses are counted in the summary)")
+        self._unknown_quals[key] = self._unknown_quals.get(key, 0) + 1
         return True
 
     def expand_strict(self, s: str, macros: dict) -> str:
@@ -416,13 +425,16 @@ class Converter:
             if not active():
                 continue
 
-            skip = False
+            skip = optional = False
             while True:
                 m = re.match(r"\{([^}]*)\}\s*", s)
                 if not m:
                     break
                 s = s[m.end():]
-                if not self.eval_brace(m.group(1).strip(), macros, loc):
+                q = m.group(1).strip()
+                if q == "optional":
+                    optional = True
+                elif not self.eval_brace(q, macros, loc):
                     skip = True
             if skip or not s:
                 continue
@@ -435,12 +447,24 @@ class Converter:
                     val = val[1:-1]
                 macros[m.group(1)] = self.expand(val, macros, loc)
                 continue
-            m = re.match(r"primaryTarget\s*=\s*(.*)$", s)
+            m = re.match(r"import\s+(.+)$", s)
             if m:
-                self.primary_target = self.primary_target or m.group(1).strip()
+                # import NAME: an environment variable used as a macro. Unknown
+                # macros already become CMake variables defaulting to $ENV{NAME}.
+                for name in re.split(r"[\s,]+", m.group(1).strip()):
+                    if name and name not in self.imported:
+                        self.imported.append(name)
                 continue
-            if re.match(r"(defineConfig|customization|import)\b", s):
-                self.warn(loc, f"'{s.split()[0]}' is not supported; ignored")
+            m = re.match(r"([A-Za-z_]\w*)\s*=\s*(.*)$", s)
+            if m and not indented:
+                key, val = m.group(1), m.group(2).strip()
+                if key == "primaryTarget":
+                    self.primary_target = self.primary_target or val
+                else:
+                    self.settings.setdefault(key, self.expand(val, macros, loc))
+                continue
+            if re.match(r"defineConfig\b", s):
+                self.warn(loc, "'defineConfig' is not supported; ignored")
                 continue
             hm = re.fullmatch(r"\[([^\]]+)\]", s)
             if hm and not entries and header_type is None and not header_tokens:
@@ -453,7 +477,8 @@ class Converter:
             m = re.match(r'("[^"]*"|\S+)\s*(?:\[([^\]]+)\])?\s*(.*)$', s)
             name = m.group(1).strip('"')
             toks = [(self.expand(t, macros, loc), loc) for t in tokenize(m.group(3))]
-            entries.append(Entry(self.expand(name, macros, loc), m.group(2), toks, lineno, dict(macros)))
+            entries.append(Entry(self.expand(name, macros, loc), m.group(2), toks, lineno, dict(macros),
+                                 optional))
         if conds:
             self.warn(rel, "unterminated #if")
         return GpjFile(path, header_type, header_tokens, entries)
@@ -663,8 +688,9 @@ class Converter:
             if below is not None:
                 below = below.plus(own)
 
-        def find(name: str, eloc: str) -> str:
-            """Next to the .gpj first, then each :sourceDir, like gbuild's search path."""
+        def find(name: str, eloc: str, optional: bool = False) -> str | None:
+            """Next to the .gpj first, then each :sourceDir, like gbuild's search path.
+            None for an {optional} entry that does not exist."""
             first = resolve_path(name, base)
             if first.startswith(SENT) or os.path.exists(first):
                 return first
@@ -672,6 +698,9 @@ class Converter:
                 cand = resolve_path(name, d)
                 if os.path.exists(cand):
                     return cand
+            if optional:
+                self.optional_missing.append(f"{eloc}: {name}")
+                return None
             self.warn(eloc, f"{name} not found (searched {base}"
                             f"{''.join(', ' + d for d in own_d.source_dirs)})")
             return first
@@ -680,12 +709,16 @@ class Converter:
             ek = self.entry_kind(e.name, e.type, eloc)
             if ek == "gpj" or (e.name.lower().endswith(".gpj") and ek in ("group", "program", "library", "shared", "select")):
                 eo, ed = self.parse_opts(e.tokens, base, e.name)
-                child = find(e.name, eloc)
+                child = find(e.name, eloc, e.optional)
+                if child is None:
+                    continue
                 child_full = full.plus(eo)
                 child_below = below.plus(eo) if below is not None else None
                 self.walk(child, e.type, child_full, child_below, ed, target, e.macros, loc=eloc)
                 continue
-            fpath = find(e.name, eloc)
+            fpath = find(e.name, eloc, e.optional)
+            if fpath is None:
+                continue
             eo, ed = self.parse_opts(e.tokens, base, e.name)
             if ed.output:
                 self.dropped["-o (object name)"] = self.dropped.get("-o (object name)", 0) + 1
@@ -790,6 +823,11 @@ class Emitter:
         """Everything that must exist once, before any target: languages,
         macro variables, and the <ns>_common INTERFACE target."""
         c = self.c
+        if c.settings:
+            self.w("# gbuild settings with no CMake equivalent (not translated):")
+            for k, v in c.settings.items():
+                self.w(f"#   {k}={cm_escape(v)}")
+            self.w()
         if c.primary_target:
             self.w(f"# primaryTarget={c.primary_target}  -> make sure your CMake toolchain file "
                    "selects the same compiler/CPU/BSP.")
@@ -1213,6 +1251,17 @@ def main(argv=None) -> int:
                   ", ".join(f"{k} x{v}" for k, v in sorted(conv.dropped.items())), file=err)
         if conv.orphans:
             print(f"  {len(conv.orphans)} source files outside any Library/Program were skipped", file=err)
+        if conv.settings:
+            print("  gbuild settings ignored: " +
+                  ", ".join(f"{k}={v}" for k, v in conv.settings.items()), file=err)
+        if conv.imported:
+            print(f"  imported environment variables: {', '.join(conv.imported)}", file=err)
+        if conv.optional_missing:
+            print(f"  {len(conv.optional_missing)} {{optional}} entries not present, skipped: " +
+                  "; ".join(conv.optional_missing), file=err)
+        if conv._unknown_quals:
+            print("  unsupported {qualifiers} (lines kept): " +
+                  ", ".join(f"{{{k}}} x{v}" for k, v in conv._unknown_quals.items()), file=err)
     return 0
 
 

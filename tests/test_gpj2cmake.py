@@ -173,6 +173,8 @@ GHS = {
     "default.gpj": """
         #!gbuild
         primaryTarget=arm_standalone.tgt
+        defaultBuildOptions=-no_rebuild_for_opt_change
+        import GHS_SDK
         [Project]
         \t-cpu=cortexr5
         \t-bsp generic
@@ -181,6 +183,7 @@ GHS = {
         \t-L"$(GHS_SDK)/lib"
         drivers/drivers.gpj\t\t[Library]
         firmware/firmware.gpj\t\t[Program]
+        {optional} extras/not_here.gpj\t\t[Library]
         """,
     "drivers/drivers.gpj": """
         #!gbuild
@@ -191,8 +194,15 @@ GHS = {
          -Ospeed
         uart.c
         vectors.arm
+        {optional} spi.c
+        {optional} i2c.c
+        {frobnicate} gpio.c
+        {frobnicate} gpio2.c
         """,
     "drivers/uart.c": "",
+    "drivers/spi.c": "",
+    "drivers/gpio.c": "",
+    "drivers/gpio2.c": "",
     "drivers/vectors.arm": "",
     "firmware/firmware.gpj": """
         #!gbuild
@@ -244,6 +254,16 @@ def test_ghs_text(tmp):
     # -map / -e are link-only: must not be compile options
     assert 'target_compile_options(fw' not in text, text
     assert "unresolved macros (now CMake variables): GHS_SDK" in err, err
+    # top-level key=value settings, import, {optional}, unknown qualifiers
+    assert "#   defaultBuildOptions=-no_rebuild_for_opt_change" in text, text
+    assert "gbuild settings ignored: defaultBuildOptions=-no_rebuild_for_opt_change" in err, err
+    assert "imported environment variables: GHS_SDK" in err, err
+    assert "drivers/spi.c" in text and "i2c.c" not in text and "not_here" not in text
+    assert "2 {optional} entries not present" in err, err
+    assert "gpio.c" in text and "gpio2.c" in text
+    assert err.count("{frobnicate}") == 2, err   # one warning + one summary line
+    for bad in ("not supported", "unhandled entry", "not found"):
+        assert bad not in err, err
     assert "prebuilt/libvendor.a not found" not in err  # -l paths are not searched
     print("ok  ghs-flavoured text checks")
 

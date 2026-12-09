@@ -62,6 +62,9 @@ python gpj2cmake.py default.gpj --split -o CMakeLists.txt
 | `:sourceDir` / `:sourceDirNonRelative`   | source search path (next to the .gpj first)            |
 | `macro X=...`, `$X` `${X}` `$(X)`        | expanded; unknown macros become CMake cache variables (default `$ENV{X}`) |
 | `#if/#ifdef/#elif/#else/#endif`, `{isdefined(X)}`, `{streq(a,b)}`, `{comment}` | evaluated at conversion time (`-m NAME=VALUE`) |
+| `import NAME`                            | `NAME` comes from the environment (CMake variable defaulting to `$ENV{NAME}`) |
+| `{optional} entry`                       | included if the file exists, skipped quietly if not (listed in the summary) |
+| `defaultBuildOptions=...`, other top-level `key=value` | gbuild settings; noted in a comment, not translated |
 | `:preexecShell` / `:postexecShell`       | commented-out `add_custom_command` TODO                |
 | `-object_dir`, `:binDirRelative`, ...    | dropped (CMake owns the build tree), listed in the summary |
 
