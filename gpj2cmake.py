@@ -29,7 +29,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -1058,12 +1058,76 @@ class Emitter:
 
 # --------------------------------------------------------------------------
 
+def write_files(files: dict, split: bool, err) -> bool:
+    """Write all files or none: each goes to a temporary file first, and the
+    real files are only replaced once every temporary file was written."""
+    def rel(p):
+        try:
+            r = os.path.relpath(p)
+        except ValueError:  # other drive
+            return os.path.normpath(p)
+        return os.path.normpath(p) if r.startswith("..") else r
+
+    read_only = [p for p in files if os.path.isfile(p) and not os.access(p, os.W_OK)]
+    if read_only:
+        print("error: these files are read-only (under source control? check them out, e.g. "
+              "'p4 edit', or clear the read-only flag):", file=err)
+        for p in read_only:
+            print(f"  {rel(p)}", file=err)
+        return False
+
+    temps: dict[str, str] = {}
+    try:
+        for path, text in files.items():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".gpj2cmake-tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            temps[path] = tmp
+    except OSError as e:
+        for tmp in temps.values():
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        where = e.filename if getattr(e, "filename", None) else "?"
+        if where.endswith(".gpj2cmake-tmp"):
+            where = where[:-len(".gpj2cmake-tmp")]
+        print(f"error: cannot write {rel(where)}: {e.strerror}", file=err)
+        print("  Choose a folder you can write to with -o, e.g. "
+              "-o %USERPROFILE%\\ghs-cmake\\CMakeLists.txt (no admin rights needed there).",
+              file=err)
+        if split:
+            print("  --split also writes a CMakeLists.txt next to each [Library]/[Program] .gpj, "
+                  "so those folders must be writable too; without --split only -o is written.",
+                  file=err)
+        print("  Nothing was written.", file=err)
+        return False
+
+    done = []
+    for path, tmp in temps.items():
+        try:
+            os.replace(tmp, path)
+            done.append(path)
+        except OSError as e:
+            print(f"error: cannot replace {rel(path)}: {e.strerror} (is it open in another "
+                  "program?)", file=err)
+            for t in temps.values():
+                if os.path.exists(t):
+                    os.remove(t)
+            if done:
+                print("  already written: " + ", ".join(rel(p) for p in done), file=err)
+            return False
+    return True
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="Convert a Green Hills gbuild .gpj project tree to CMake targets.")
     ap.add_argument("gpj", help="top-level project file, usually default.gpj")
     ap.add_argument("-o", "--output", default="CMakeLists.txt",
-                    help="file to write (default: CMakeLists.txt in the current directory)")
+                    help="file to write, or a folder to write CMakeLists.txt into "
+                         "(default: CMakeLists.txt in the current directory)")
     ap.add_argument("-m", "--macro", action="append", default=[], metavar="NAME=VALUE",
                     help="define a gbuild macro (for $NAME and #if); repeatable")
     ap.add_argument("--namespace", default="ghs",
@@ -1091,6 +1155,13 @@ def main(argv=None) -> int:
     ap.add_argument("-q", "--quiet", action="store_true", help="only print warnings")
     ap.add_argument("--version", action="version", version=__version__)
     a = ap.parse_args(argv)
+
+    # -o may name a folder: write CMakeLists.txt inside it.
+    if os.path.isdir(a.output) or a.output.endswith(("/", "\\")):
+        a.output = os.path.join(a.output, "CMakeLists.txt")
+    if not os.path.isfile(a.gpj):
+        print(f"error: {a.gpj} not found", file=sys.stderr)
+        return 1
 
     macros = {}
     for m in a.macro:
@@ -1122,13 +1193,11 @@ def main(argv=None) -> int:
             print(f"  {os.path.relpath(path)}", file=err)
         return 1
 
-    for path, text in files.items():
-        if a.dry_run:
+    if a.dry_run:
+        for path in files:
             print(f"would write {os.path.relpath(path)}", file=err)
-            continue
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+    elif not write_files(files, a.split, err):
+        return 1
     if a.split and not a.quiet:
         print(f"gpj2cmake: wrote {len(files)} CMake files (--split)", file=err)
     if not a.quiet:
