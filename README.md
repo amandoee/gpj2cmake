@@ -46,6 +46,11 @@ A `.gpj` outside your project (for example a BSP in `C:/ghs/int178`) never gets 
 file written next to it: its CMakeLists.txt goes to `_gpj_external/<folder>/` next
 to the top-level output instead.
 
+CMake keeps one set of per-file options per file in each directory. When two
+targets compile the same file with different subproject or file options (as gbuild
+allows), the second target goes to `_gpj_scope/<target>/CMakeLists.txt`, added with
+`add_subdirectory`, so each target compiles the file with its own options.
+
 ## What it maps
 
 | gbuild                                   | CMake                                                  |

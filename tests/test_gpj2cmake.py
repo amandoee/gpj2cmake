@@ -914,6 +914,74 @@ def test_option_order(tmp):
     print("ok  option order: inherited options first, a project's own win")
 
 
+def test_shared_file_scopes(tmp):
+    """The same source compiled by two targets with different per-file options
+    (subprojects with other options, or none): CMake keeps one set of per-file
+    options per file per directory, so the second target goes to its own folder
+    under _gpj_scope/, and each target compiles the file with its own options."""
+    root = os.path.join(tmp, "scopes")
+    write(root, "default.gpj", "#!gbuild\n[Project]\nprog.gpj [Program]\n")
+    write(root, "prog.gpj", "#!gbuild\n[Program]\n -o prog\nmain.c\nliba.gpj [Library]\n"
+                            "libb.gpj [Library]\nlibc.gpj [Library]\n")
+    write(root, "liba.gpj", "#!gbuild\n[Library]\nffs_a.gpj [Subproject]\n")
+    write(root, "ffs_a.gpj", "#!gbuild\n[Subproject]\n -DINT_178\n -DWHICH=a\nffs/shared.c\n")
+    write(root, "libb.gpj", "#!gbuild\n[Library]\nffs_b.gpj [Subproject]\n")
+    write(root, "ffs_b.gpj", "#!gbuild\n[Subproject]\n -DWHICH=b\nffs/shared.c\n")
+    write(root, "libc.gpj", "#!gbuild\n[Library]\nffs/shared.c\n")   # no per-file options
+    write(root, "ffs/shared.c", "#ifdef INT_178\n#define V 178\n#else\n#define V 0\n#endif\n"
+                                "#ifndef WHICH\n#define WHICH c\n#endif\n#define CAT(x) shared_##x\n"
+                                "#define F(x) CAT(x)\nint F(WHICH)(void) { return V; }\n")
+    write(root, "main.c", "#include <stdio.h>\nint shared_a(void); int shared_b(void); int shared_c(void);\n"
+                          'int main(void) { printf("%d %d %d\\n", shared_a(), shared_b(), shared_c());'
+                          " return 0; }\n")
+    gen = os.path.join(root, "gen")
+    _, out = convert(os.path.join(root, "default.gpj"), os.path.join(gen, "CMakeLists.txt"),
+                  "--standalone", "s")
+    assert "different per-file options" not in out, out
+    scoped = [d for d in os.listdir(os.path.join(gen, "_gpj_scope"))]
+    assert len(scoped) == 2, scoped                      # liba stays, libb and libc move
+    if have_build_tools():
+        b = os.path.join(root, "b")
+        env = dict(os.environ, CC="gcc", CXX="g++")
+        for cmd in (["cmake", "-S", gen, "-B", b, "-G", "Ninja"], ["cmake", "--build", b]):
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            assert r.returncode == 0, r.stdout + r.stderr
+        exe = [os.path.join(b, f) for f in os.listdir(b) if f.startswith("prog")][0]
+        r = subprocess.run([exe], capture_output=True, text=True)
+        assert r.stdout.strip() == "178 0 0", r.stdout
+    help_ = subprocess.run(["cmake", "--help"], capture_output=True, text=True).stdout \
+        if shutil.which("cmake") else ""
+    if "Green Hills MULTI" in help_:
+        r_ = root.replace(os.sep, "/")
+        for t in ("gbuild", "ccintppc"):
+            write(os.path.join(root, "comp"), t + ".exe", "")
+        os.makedirs(os.path.join(root, "int178"), exist_ok=True)
+        write(root, "tc.cmake", f"""
+            set(CMAKE_SYSTEM_NAME GHS-MULTI)
+            set(CMAKE_MAKE_PROGRAM "{r_}/comp/gbuild.exe")
+            set(CMAKE_C_COMPILER "{r_}/comp/ccintppc.exe")
+            set(CMAKE_C_COMPILER_ID GHS)
+            set(CMAKE_C_COMPILER_FORCED TRUE)
+            set(CMAKE_C_COMPILER_ID_RUN TRUE)
+            set(GHS_OS_DIR "{r_}/int178")
+            """)
+        bg = os.path.join(root, "bg")
+        r = subprocess.run(["cmake", "-S", gen, "-B", bg, "-G", "Green Hills MULTI",
+                            "-T", os.path.join(root, "comp"), "-A", "ppc",
+                            "--toolchain", os.path.join(root, "tc.cmake")], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+        seen = {}
+        for dp, _, fs in os.walk(bg):
+            for f_ in fs:
+                if f_.endswith(".gpj") and os.path.basename(dp) in ("liba.dir", "libb.dir", "libc.dir"):
+                    seen.setdefault(os.path.basename(dp)[3], "")
+                    seen[os.path.basename(dp)[3]] += read(os.path.join(dp, f_))
+        assert "-DINT_178" in seen["a"] and "-DWHICH=a" in seen["a"], seen
+        assert "-DINT_178" not in seen["b"] and "-DWHICH=b" in seen["b"], seen
+        assert "-DINT_178" not in seen["c"] and "-DWHICH" not in seen["c"], seen
+    print("ok  a file shared by targets keeps each target's per-file options")
+
+
 def build_and_run(src, build, exe_rel):
     env = dict(os.environ, CC="gcc", CXX="g++", ASM="gcc")
     for cmd in (["cmake", "-S", src, "-B", build, "-G", "Ninja"], ["cmake", "--build", build]):
@@ -1015,6 +1083,7 @@ if __name__ == "__main__":
         test_os_dir_int178(tmp)
         test_asm_ghs_generator(tmp)
         test_option_order(tmp)
+        test_shared_file_scopes(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:

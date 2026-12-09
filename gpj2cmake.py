@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.5.4"
+__version__ = "0.5.5"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -284,6 +284,7 @@ def to_vars(s: str) -> str:
     return s
 
 
+SCOPE_DIR = "_gpj_scope"         # targets that need their own per-file options
 EXTERNAL_DIR = "_gpj_external"   # --split: targets whose .gpj is outside the project
 LISTDIR = "\x01"   # becomes ${CMAKE_CURRENT_LIST_DIR} after escaping
 # Where paths inside the project are written relative to: set by Emitter for
@@ -1898,12 +1899,66 @@ class Emitter:
         self.w("# gbuild semantics: options are PRIVATE; top-level project options live in "
                f"{self.common}.")
         self.preamble(top)
+        files: dict[str, str] = {}
+        self.emit_group(list(c.targets.values()), files)
+        self.orphans_block()
+        files[self.out_file] = self.text()
+        return files
+
+    @staticmethod
+    def scopes(targets: list) -> list[list]:
+        """Groups of targets in which every source file compiled by more than one
+        target has the same per-file options. set_source_files_properties holds
+        one set per file per CMake directory, so each group gets a directory."""
+        groups: list[tuple[list, dict]] = []
+        for t in targets:
+            fmap: dict = {}
+            for src in t.sources:
+                fmap.setdefault(src.path, src.opts.key())
+            for ts, seen in groups:
+                if all(seen.get(path, k) == k for path, k in fmap.items()):
+                    ts.append(t)
+                    seen.update(fmap)
+                    break
+            else:
+                groups.append(([t], dict(fmap)))
+        return [ts for ts, _ in groups]
+
+    def emit_group(self, targets: list, files: dict):
+        """The targets of one CMakeLists.txt (at self.outdir). A target that
+        compiles a file another one compiles too, but with other per-file
+        options, goes to its own folder _gpj_scope/<target>/ (add_subdirectory)."""
+        groups = self.scopes(targets)
         per_file: dict[str, tuple] = {}
-        for t in c.targets.values():
+        for t in groups[0] if groups else []:
             self.target(t, self.common, per_file)
         self.per_file_block(per_file)
-        self.orphans_block()
-        return self.text()
+        if len(groups) < 2:
+            return
+        here, saved = self.outdir, self.lines
+        subs = []
+        for ts in groups[1:]:
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", ts[0].name)
+            dest = posixpath.join(here, SCOPE_DIR, name)
+            self.lines = []
+            self.outdir = dest
+            self.w(f"{self.GENERATED} {__version__} from "
+                   + ", ".join(sorted({self.rel(t.gpj) for t in ts})))
+            self.w("# These targets compile some of the same files as targets elsewhere, with")
+            self.w("# other per-file options; per-file options belong to a CMake directory.")
+            self.w()
+            per_file = {}
+            for t in ts:
+                self.target(t, self.common, per_file)
+            self.per_file_block(per_file)
+            files[posixpath.join(dest, "CMakeLists.txt")] = self.text()
+            subs.append(name)
+        self.outdir, self.lines = here, saved
+        self.w("# Targets that compile some of the same files with other per-file options")
+        self.w("# (as gbuild does); CMake keeps per-file options per directory.")
+        for name in subs:
+            self.w(f'add_subdirectory("{SCOPE_DIR}/{name}")')
+        self.w()
 
     def emit_split(self) -> dict[str, str]:
         """One CMakeLists.txt in the folder of each Library/Program .gpj (targets
@@ -1946,10 +2001,7 @@ class Emitter:
                 self.w(f"# These .gpj files are outside the project ({show_macros(to_vars(d))}),")
                 self.w("# so this file is kept with the generated ones instead of next to them.")
             self.w()
-            per_file: dict[str, tuple] = {}
-            for t in targets:
-                self.target(t, self.common, per_file)
-            self.per_file_block(per_file)
+            self.emit_group(targets, files)
             files[posixpath.join(dest, "CMakeLists.txt")] = self.text()
 
             self.outdir = top_dir
@@ -1976,10 +2028,7 @@ class Emitter:
             for src, b in subdirs:
                 self.w(f"add_subdirectory({src}{' ' + b if b else ''})")
             self.w()
-        per_file = {}
-        for t in groups.get(top_dir, []):
-            self.target(t, self.common, per_file)
-        self.per_file_block(per_file)
+        self.emit_group(groups.get(top_dir, []), files)
         self.orphans_block()
         files[top_file] = self.text()
         return files
@@ -2097,12 +2146,12 @@ class Emitter:
             self.w(f"# add_custom_command(TARGET {t.name} {when} COMMAND {cm_escape(text)})")
 
         for s in t.sources:
-            if s.opts.empty():
-                continue
             prev = per_file.get(s.path)
             if prev and prev[0].key() != s.opts.key():
-                c.warn(os.path.relpath(t.gpj), f"{os.path.relpath(s.path)} has different per-file options "
-                                               f"in {prev[1]} and {t.name}; using those from {prev[1]}")
+                # other targets with other options are in another folder (emit_group)
+                c.warn(os.path.relpath(t.gpj), f"{os.path.relpath(s.path)} is listed more than once "
+                                               f"in {t.name} with different per-file options; "
+                                               "using the first")
                 continue
             per_file.setdefault(s.path, (s.opts, t.name))
         self.w()
@@ -2248,7 +2297,7 @@ def main(argv=None) -> int:
         return 1
     em = Emitter(conv, a.output, a.namespace, a.asm_language, a.public_includes, a.absolute,
                  a.configure_depends, a.standalone is not None, a.standalone or "")
-    files = em.emit_split() if a.split else {norm(os.path.abspath(a.output)): em.emit()}
+    files = em.emit_split() if a.split else em.emit()
 
     err = sys.stderr
     for w in conv.warnings:
