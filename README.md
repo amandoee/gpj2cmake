@@ -57,7 +57,7 @@ to the top-level output instead.
 | `[Project]` / `[Subproject]` / `[Container]` | flattened; options inherited like gbuild does     |
 | `[Reference]` + `:reference=a;b;c`       | links the referenced project; it inherits no options   |
 | `[Select One]` + `:select=800,c`         | only the first file matching the priority list (default: the target's asm, then `.c`) |
-| options in the top `.gpj` header         | `INTERFACE` target `ghs_common`, linked by every target |
+| options in the top `.gpj` header         | `INTERFACE` target `ghs_common`, linked by every target; its options come before the target's own, as in gbuild, so the target's win |
 | options on / inside a target             | `target_compile_definitions/_options/_include_directories` (PRIVATE) |
 | options on a subproject or a single file | `set_source_files_properties`                          |
 | `-o libfoo.a`                            | `PREFIX "" OUTPUT_NAME libfoo SUFFIX .a` (exact name)  |

@@ -881,6 +881,39 @@ def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
 
+def test_option_order(tmp):
+    """gbuild passes inherited options first and a project's own after them, so
+    the child's setting wins (manual: a top-level -cpu overridden in a
+    sub-project). The CMake output must keep that order: top-level -D/-I/options
+    first, the target's after, and no second copy from linking <ns>_common."""
+    if not have_build_tools():
+        print("skip option order (cmake/ninja/gcc missing)")
+        return
+    root = os.path.join(tmp, "order")
+    write(root, "default.gpj", "#!gbuild\n[Project]\n -DMODE=1\n -Iri\n -O1\napp.gpj [Program]\n")
+    write(root, "app.gpj", "#!gbuild\n[Program]\n -DMODE=2\n -Iti\n -O2\n -o app\nmain.c\n")
+    write(root, "ri/who.h", '#define WHO "root"\n')
+    write(root, "ti/who.h", '#define WHO "target"\n')
+    write(root, "main.c", '#include <stdio.h>\n#include "who.h"\n'
+                          'int main(void) { printf("%s %d\\n", WHO, MODE); return 0; }\n')
+    gen = os.path.join(root, "gen")
+    convert(os.path.join(root, "default.gpj"), os.path.join(gen, "CMakeLists.txt"),
+            "--standalone", "o")
+    b = os.path.join(root, "b")
+    env = dict(os.environ, CC="gcc", CXX="g++")
+    for cmd in (["cmake", "-S", gen, "-B", b, "-G", "Ninja"], ["cmake", "--build", b]):
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stdout + r.stderr
+    ninja = read(os.path.join(b, "build.ninja"))
+    assert "DEFINES = -DMODE=1 -DMODE=2" in ninja, ninja
+    assert "FLAGS = -O1 -O2" in ninja, ninja
+    exe = [os.path.join(b, f) for f in os.listdir(b) if f.startswith("app")][0]
+    r = subprocess.run([exe], capture_output=True, text=True)
+    # gbuild order: the top project's -I is searched first, the program's -D wins
+    assert r.stdout.strip() == "root 2", r.stdout
+    print("ok  option order: inherited options first, a project's own win")
+
+
 def build_and_run(src, build, exe_rel):
     env = dict(os.environ, CC="gcc", CXX="g++", ASM="gcc")
     for cmd in (["cmake", "-S", src, "-B", build, "-G", "Ninja"], ["cmake", "--build", build]):
@@ -981,6 +1014,7 @@ if __name__ == "__main__":
         test_option_values_per_generator(tmp)
         test_os_dir_int178(tmp)
         test_asm_ghs_generator(tmp)
+        test_option_order(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:

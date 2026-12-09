@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -1756,6 +1756,16 @@ class Emitter:
         self.w('  set(GPJ2CMAKE_Q "")')
         self.w("endif()")
         self.w()
+        self.w("# gbuild passes the options a project inherits first and its own after them, so")
+        self.w("# its own win ('-c99' in a library over '-ansi' at the top). CMake would put a")
+        self.w("# linked INTERFACE target's options last, so each target takes the top-level")
+        self.w("# options first here; CMake then drops the copies that linking adds.")
+        self.w("function(gpj2cmake_inherit target common)")
+        self.w("  foreach(_p COMPILE_OPTIONS COMPILE_DEFINITIONS INCLUDE_DIRECTORIES)")
+        self.w('    set_property(TARGET ${target} APPEND PROPERTY ${_p} "$<TARGET_PROPERTY:${common},INTERFACE_${_p}>")')
+        self.w("  endforeach()")
+        self.w("endfunction()")
+        self.w()
 
         common = self.common
         self.w(f"# Options from the top-level project ({top})")
@@ -2055,6 +2065,7 @@ class Emitter:
             self.w(f"# From a [Reference]: inherits no project options, so not linked to {common}")
         else:
             self.w(f"target_link_libraries({t.name} PRIVATE {common})")
+            self.w(f"gpj2cmake_inherit({t.name} {common})")
         # target-level options = everything inherited minus the root project's
         o = Opts(*(getattr(t.opts, f)[len(getattr(c.root_opts, f)):]
                    if getattr(t.opts, f)[:len(getattr(c.root_opts, f))] == getattr(c.root_opts, f)
