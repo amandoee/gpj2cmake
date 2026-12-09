@@ -87,7 +87,10 @@ to the top-level output instead.
 
 Assembly files (`.s`, `.arm`, `.ppc`, `.850`, `.cppasm`, ...) are compiled with
 `LANGUAGE C` by default: the GHS driver picks the assembler from the extension.
-Use `--asm-language ASM` if your toolchain has CMake ASM support. `.C` is C++
+Use `--asm-language ASM` if your toolchain has CMake ASM support. With the Green
+Hills MULTI generator no language is set on assembly files: that generator writes
+the language as the gbuild file type (`tcr.ppc [C]` would be compiled as C), and
+without one gbuild goes by the extension, as in your own `.gpj` files. `.C` is C++
 unless the macro `GHS_IGNORE_CAPS_FOR_C_FILE_EXT=1` is set, as in gbuild.
 
 ## Macros from your toolchain file, the environment and PATH

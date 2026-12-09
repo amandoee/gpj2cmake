@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -2031,10 +2031,14 @@ class Emitter:
             if self.asm_lang == "C":
                 self.w("# The GHS driver picks the assembler from the file extension, so assembly")
                 self.w("# goes through the C compiler driver (use --asm-language ASM to change).")
-            self.w("set_source_files_properties(")
+            self.w("# The Green Hills MULTI generator writes the language as the gbuild file type")
+            self.w("# ('x.ppc [C]' would compile it as C); without one, gbuild goes by the extension.")
+            self.w('if(NOT CMAKE_GENERATOR MATCHES "^Green Hills")')
+            self.w("  set_source_files_properties(")
             for a in asm:
-                self.w(f"    {a}")
-            self.w(f"    PROPERTIES LANGUAGE {self.asm_lang})")
+                self.w(f"      {a}")
+            self.w(f"      PROPERTIES LANGUAGE {self.asm_lang})")
+            self.w("endif()")
 
         props = []
         if t.output_file and t.kind not in OBJECT_KINDS:

@@ -239,7 +239,7 @@ def test_ghs_text(tmp):
         'set_target_properties(drivers PROPERTIES PREFIX "" OUTPUT_NAME "libdrivers" SUFFIX ".a")',
         '"VERSION_STR=\\"1.2\\""',
         '"LIST=a\\;b"',
-        '"${CMAKE_CURRENT_LIST_DIR}/../drivers/vectors.arm"\n    PROPERTIES LANGUAGE C)',
+        '"${CMAKE_CURRENT_LIST_DIR}/../drivers/vectors.arm"\n      PROPERTIES LANGUAGE C)\nendif()',
         'add_executable(fw)',
         'OUTPUT_NAME "fw" SUFFIX ".elf"',
         '"${GPJ2CMAKE_SHELL}-e __start"',
@@ -828,6 +828,55 @@ def test_os_dir_int178(tmp):
     print("ok  os_dir int178 (Green Hills MULTI top project)")
 
 
+def test_asm_ghs_generator(tmp):
+    """With the Green Hills MULTI generator, assembly files must reach gbuild with
+    no file type, so gbuild goes by the extension: CMake writes the source
+    language as the type, and 'tcr.ppc [C]' compiles assembly as C."""
+    if not shutil.which("cmake"):
+        print("skip asm with Green Hills MULTI (cmake missing)")
+        return
+    if "Green Hills MULTI" not in subprocess.run(["cmake", "--help"], capture_output=True,
+                                                 text=True).stdout:
+        print("skip asm with Green Hills MULTI (generator not available)")
+        return
+    root = os.path.join(tmp, "asmghs")
+    r_ = root.replace(os.sep, "/")
+    for t in ("gbuild", "ccintppc"):
+        write(os.path.join(root, "comp"), t + ".exe", "")
+    os.makedirs(os.path.join(root, "int178"), exist_ok=True)
+    write(root, "tc.cmake", f"""
+        set(CMAKE_SYSTEM_NAME GHS-MULTI)
+        set(CMAKE_MAKE_PROGRAM "{r_}/comp/gbuild.exe")
+        set(CMAKE_C_COMPILER "{r_}/comp/ccintppc.exe")
+        set(CMAKE_C_COMPILER_ID GHS)
+        set(CMAKE_C_COMPILER_FORCED TRUE)
+        set(CMAKE_C_COMPILER_ID_RUN TRUE)
+        set(GHS_OS_DIR "{r_}/int178")
+        """)
+    write(root, "src/default.gpj", "#!gbuild\n[Library]\nmain.c\ntcr.ppc\nx.s\nsub.gpj\n")
+    write(root, "src/sub.gpj", "#!gbuild\n[Subproject]\n -DSUBASM\ny.800\n")
+    for f in ("main.c", "tcr.ppc", "x.s", "y.800"):
+        write(root, "src/" + f, "")
+    gen = os.path.join(root, "gen")
+    convert(os.path.join(root, "src", "default.gpj"), os.path.join(gen, "CMakeLists.txt"),
+            "--standalone", "t")
+    b = os.path.join(root, "b")
+    r = subprocess.run(["cmake", "-S", gen, "-B", b, "-G", "Green Hills MULTI",
+                        "-T", os.path.join(root, "comp"), "-A", "ppc",
+                        "--toolchain", os.path.join(root, "tc.cmake")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    gpjs = ""
+    for dp, _, fs in os.walk(os.path.join(b, "CMakeFiles", "default.dir")):
+        for f_ in fs:
+            gpjs += read(os.path.join(dp, f_))
+    lines = [ln.strip() for ln in gpjs.splitlines()]
+    for f in ("tcr.ppc", "x.s", "y.800"):
+        hits = [ln for ln in lines if ln.endswith(f) or (f + " [") in ln]
+        assert hits and all(ln.endswith(f) for ln in hits), (f, gpjs)   # no [C] / [ASM]
+    assert "-DSUBASM" in lines, gpjs                                     # per-file option kept
+    print("ok  assembly with Green Hills MULTI (no file type, gbuild uses the extension)")
+
+
 def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
@@ -931,6 +980,7 @@ if __name__ == "__main__":
         test_split_external(tmp)
         test_option_values_per_generator(tmp)
         test_os_dir_int178(tmp)
+        test_asm_ghs_generator(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:
