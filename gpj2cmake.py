@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -1934,8 +1934,11 @@ def main(argv=None) -> int:
     ap.add_argument("--version", action="version", version=__version__)
     a = ap.parse_args(argv)
 
-    # -o may name a folder: write CMakeLists.txt inside it.
-    if os.path.isdir(a.output) or a.output.endswith(("/", "\\")):
+    # -o may name a folder: write CMakeLists.txt inside it. A name without an
+    # extension that is not an existing file is a folder too (-o cmake_out).
+    out_base = os.path.basename(a.output.rstrip("/\\"))
+    if (os.path.isdir(a.output) or a.output.endswith(("/", "\\"))
+            or (not os.path.isfile(a.output) and "." not in out_base)):
         a.output = os.path.join(a.output, "CMakeLists.txt")
     if not os.path.isfile(a.gpj):
         print(f"error: {a.gpj} not found", file=sys.stderr)
@@ -1990,14 +1993,19 @@ def main(argv=None) -> int:
             print(f"would write {os.path.relpath(path)}", file=err)
     elif not write_files(files, a.split, err):
         return 1
-    if a.split and not a.quiet:
-        print(f"gpj2cmake: wrote {len(files)} CMake files (--split)", file=err)
+    if not a.dry_run and not a.quiet:
+        shown = list(files)
+        print(f"gpj2cmake: wrote {len(files)} file{'s' if len(files) != 1 else ''}:", file=err)
+        for path in shown[:20]:
+            print(f"  {os.path.normpath(path)}", file=err)
+        if len(shown) > 20:
+            print(f"  ... and {len(shown) - 20} more next to their .gpj files", file=err)
     if not a.quiet:
         libs = [t for t in conv.targets.values() if t.kind != "program"]
         progs = [t for t in conv.targets.values() if t.kind == "program"]
         print(f"gpj2cmake: {len(conv.gpj_files)} .gpj files -> {len(libs)} libraries, "
               f"{len(progs)} programs, "
-              f"{sum(len(t.sources) for t in conv.targets.values())} sources -> {a.output}", file=err)
+              f"{sum(len(t.sources) for t in conv.targets.values())} sources", file=err)
         for name, (val, src, _) in conv.used_ext.items():
             print(f"  ${name} = {val}  (from {src})", file=err)
         if conv.unresolved:

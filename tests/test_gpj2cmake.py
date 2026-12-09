@@ -620,6 +620,25 @@ def test_macro_order(tmp):
     print("ok  macros used before their definition, bare %expand_path()")
 
 
+def test_output_folder(tmp):
+    """-o naming a folder that does not exist yet (no extension) writes
+    CMakeLists.txt inside it, and the summary gives the full path."""
+    root = os.path.join(tmp, "outfolder")
+    write(root, "default.gpj", "#!gbuild\n[Program]\nmain.c\n")
+    write(root, "main.c", "")
+    r = subprocess.run([sys.executable, TOOL, "default.gpj", "-o", "cmake_out"],
+                       capture_output=True, text=True, cwd=root)
+    assert r.returncode == 0, r.stderr
+    want = os.path.join(root, "cmake_out", "CMakeLists.txt")
+    assert os.path.isfile(want), os.listdir(root)
+    assert os.path.normpath(want) in r.stderr, r.stderr
+    # an existing extensionless file is still overwritten as a file only if gpj2cmake made it
+    r = subprocess.run([sys.executable, TOOL, "default.gpj", "-o", "x.cmake"],
+                       capture_output=True, text=True, cwd=root)
+    assert os.path.isfile(os.path.join(root, "x.cmake")), r.stderr
+    print("ok  -o folder without a trailing slash; full paths in the summary")
+
+
 def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
@@ -718,6 +737,7 @@ if __name__ == "__main__":
         test_source_dir_search(tmp)
         test_toolchain_macros(tmp)
         test_macro_order(tmp)
+        test_output_folder(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:
