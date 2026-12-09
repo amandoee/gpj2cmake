@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.4.4"
+__version__ = "0.4.5"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -284,6 +284,7 @@ def to_vars(s: str) -> str:
     return s
 
 
+EXTERNAL_DIR = "_gpj_external"   # --split: targets whose .gpj is outside the project
 LISTDIR = "\x01"   # becomes ${CMAKE_CURRENT_LIST_DIR} after escaping
 # Where paths inside the project are written relative to: set by Emitter for
 # the file it is writing (it changes per file with --split).
@@ -1760,22 +1761,38 @@ class Emitter:
         # Folders first, so the top-level file can list them.
         subdirs: list[tuple[str, str | None]] = []   # (source dir expr, binary dir or None)
         used_bins: set[str] = set()
+        used_ext: set[str] = set()
         for d, targets in groups.items():
             if d == top_dir:
                 continue
-            self.outdir = d
+            # Never write into folders outside the project (an RTOS or BSP
+            # install such as C:/ghs/int178): those targets get a folder
+            # under the top-level output instead.
+            dest = d
+            if not self.in_project(d):
+                base = re.sub(r"[^A-Za-z0-9_.-]", "_", posixpath.basename(d)) or "dir"
+                name, n = base, 2
+                while name.lower() in used_ext:
+                    name = f"{base}_{n}"; n += 1
+                used_ext.add(name.lower())
+                dest = posixpath.join(top_dir, EXTERNAL_DIR, name)
+            self.outdir = dest
             self.w(f"{self.GENERATED} {__version__} from "
                    + ", ".join(sorted({self.rel(t.gpj) for t in targets})))
             self.w(f"# Added by {self.rel(top_file)}, which defines {self.common} and the "
                    "gbuild macro variables.")
+            if dest != d:
+                self.w(f"# These .gpj files are outside the project ({show_macros(to_vars(d))}),")
+                self.w("# so this file is kept with the generated ones instead of next to them.")
             self.w()
             per_file: dict[str, tuple] = {}
             for t in targets:
                 self.target(t, self.common, per_file)
             self.per_file_block(per_file)
-            files[posixpath.join(d, "CMakeLists.txt")] = self.text()
+            files[posixpath.join(dest, "CMakeLists.txt")] = self.text()
 
             self.outdir = top_dir
+            d = dest
             r = self.rel(d)
             if r.startswith("../") or is_abs(r):
                 # Outside the top-level folder: CMake needs an explicit binary dir.

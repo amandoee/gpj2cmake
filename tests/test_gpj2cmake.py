@@ -684,6 +684,32 @@ def test_spaced_option_values(tmp):
     print("ok  option values written as a separate word, file paths in options")
 
 
+def test_split_external(tmp):
+    """--split never writes into folders outside the project (e.g. an RTOS
+    install): those targets get a folder under the top-level output."""
+    root = os.path.join(tmp, "splitext")
+    ghs = os.path.join(root, "ghs", "int178")
+    proj = os.path.join(root, "proj")
+    write(ghs, "bsp/kernel/INTEGRITY_BSP.gpj", "#!gbuild\n[Library]\nk.c\n")
+    write(ghs, "bsp/kernel/k.c", "")
+    write(proj, "default.gpj", "#!gbuild\n[Project]\napp/app.gpj [Program]\n"
+                               "$GHS_RTOS_BASE/bsp/kernel/INTEGRITY_BSP.gpj\n")
+    write(proj, "app/app.gpj", "#!gbuild\n[Program]\nmain.c\n")
+    write(proj, "app/main.c", "")
+    env = dict(os.environ, GHS_RTOS_BASE=ghs.replace(os.sep, "/"))
+    r = subprocess.run([sys.executable, TOOL, "default.gpj", "--split"],
+                       capture_output=True, text=True, cwd=proj, env=env)
+    assert r.returncode == 0, r.stderr
+    assert not os.path.exists(os.path.join(ghs, "bsp", "kernel", "CMakeLists.txt")), r.stderr
+    ext = os.path.join(proj, "_gpj_external", "kernel", "CMakeLists.txt")
+    with open(ext) as f:
+        text = f.read()
+    assert '"${GHS_RTOS_BASE}/bsp/kernel/k.c"' in text, text      # from the environment
+    with open(os.path.join(proj, "CMakeLists.txt")) as f:
+        assert 'add_subdirectory("_gpj_external/kernel")' in f.read()
+    print("ok  --split keeps targets from outside the project in the output tree")
+
+
 def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
@@ -784,6 +810,7 @@ if __name__ == "__main__":
         test_macro_order(tmp)
         test_output_folder(tmp)
         test_spaced_option_values(tmp)
+        test_split_external(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:

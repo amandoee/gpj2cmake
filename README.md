@@ -42,6 +42,10 @@ python gpj2cmake.py default.gpj --split -o CMakeLists.txt
 - gpj2cmake never overwrites a file it did not generate (checked by the first
   line). It stops and lists them instead, unless you pass `--force`.
 
+A `.gpj` outside your project (for example a BSP in `C:/ghs/int178`) never gets a
+file written next to it: its CMakeLists.txt goes to `_gpj_external/<folder>/` next
+to the top-level output instead.
+
 ## What it maps
 
 | gbuild                                   | CMake                                                  |
