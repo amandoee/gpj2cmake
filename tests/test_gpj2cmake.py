@@ -639,6 +639,34 @@ def test_output_folder(tmp):
     print("ok  -o folder without a trailing slash; full paths in the summary")
 
 
+def test_spaced_option_values(tmp):
+    """'-opt value' written as two words: numbers and file paths stay with
+    their option; a data file makes it a link option."""
+    root = os.path.join(tmp, "spaced")
+    write(root, "default.gpj", """
+        #!gbuild
+        [Program]
+         --diag_suppress 228
+         --diag_suppress 223,144
+         -rawimport data/fw.bin
+         -stack 64
+         stray_word
+        main.c
+        """)
+    write(root, "main.c", "")
+    write(root, "data/fw.bin", "")
+    text, err = convert(os.path.join(root, "default.gpj"), os.path.join(root, "out", "CMakeLists.txt"))
+    comp = text.split("target_compile_options(", 1)[1].split(")", 1)[0]
+    link = text.split("target_link_options(", 1)[1].split(")", 1)[0]
+    for want in ('"SHELL:--diag_suppress 228"', '"SHELL:--diag_suppress 223,144"', '"SHELL:-stack 64"'):
+        assert want in comp, want + "\n" + text
+    fw = os.path.join(root, "data", "fw.bin").replace(os.sep, "/")
+    assert f'"SHELL:-rawimport {fw}"' in link, text
+    assert "unexpected token" not in err and err.count("stray_word") == 2, err   # warning + summary
+    assert "--diag_suppress x2" in err, err
+    print("ok  option values written as a separate word")
+
+
 def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
@@ -738,6 +766,7 @@ if __name__ == "__main__":
         test_toolchain_macros(tmp)
         test_macro_order(tmp)
         test_output_folder(tmp)
+        test_spaced_option_values(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:

@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -410,6 +410,8 @@ class Converter:
         self.detected: dict[str, tuple] = {}
         self.used_ext: dict[str, tuple] = {}
         self._expanding: set[str] = set()
+        self.spaced: dict[str, int] = {}          # '-opt value' options seen
+        self.stray: dict[str, int] = {}           # words in options that follow no option
         self._noted: set[str] = set()
 
     # ---- diagnostics
@@ -835,7 +837,7 @@ class Converter:
         for k, (t, _, _) in enumerate(out):
             if t.startswith("-") and "=" in t:
                 self.opt_values[t.split("=", 1)[0]] = t.split("=", 1)[1]
-            elif t in TWO_TOKEN and k + 1 < len(out):
+            elif k + 1 < len(out) and (t in TWO_TOKEN or self.takes_spaced_value(t, out[k + 1][0])):
                 self.opt_values[t] = out[k + 1][0]
         return out
 
@@ -919,14 +921,39 @@ class Converter:
             return False
 
     # ---- options
+    def takes_spaced_value(self, opt: str, nxt) -> bool:
+        """gbuild passes an option and its value as two words when the option
+        is written '-opt value'. Any '-option' without '=' followed by a word
+        that is not itself an option or a file gbuild handles is read that way."""
+        if nxt is None or not opt.startswith("-") or "=" in opt or opt in TWO_TOKEN:
+            return False
+        if nxt.startswith(("-", ":")):
+            return False
+        ext = os.path.splitext(nxt)[1].lower()
+        return ext not in LD_EXT | OBJ_EXT | ARCHIVE_EXT
+
     def parse_opts(self, toks: list, base: str, ctx: str) -> tuple[Opts, Directives]:
         o, d = Opts(), Directives()
         i = 0
         while i < len(toks):
             t, loc, passes = toks[i]
             arg = None
+            data_file = False
             if t in TWO_TOKEN and i + 1 < len(toks):
                 arg = toks[i + 1][0]; i += 1
+            elif self.takes_spaced_value(t, toks[i + 1][0] if i + 1 < len(toks) else None):
+                # '--diag_suppress 228', '-opt file.bin': the value is the next word
+                arg = toks[i + 1][0]; i += 1
+                self.spaced[t] = self.spaced.get(t, 0) + 1
+                if SENT not in arg and not is_abs(arg.replace("\\", "/")):
+                    near = resolve_path(arg, base)
+                    if os.path.exists(near) and ("/" in arg or "\\" in arg or "." in arg):
+                        arg = near          # a file: CMake compiles from another folder
+                elif SENT not in arg:
+                    arg = norm(arg)
+                if os.path.isfile(arg) and os.path.splitext(arg)[1].lower() not in (
+                        C_EXT | CXX_EXT | ASM_EXT | HDR_EXT):
+                    data_file = True        # '-opt image.bin': an input for the link step
             i += 1
 
             if t.startswith(":"):
@@ -993,14 +1020,19 @@ class Converter:
                     key = "{pass=" + ",".join(sorted(passes)) + "}"
                     self.dropped[key] = self.dropped.get(key, 0) + 1
                 continue
-            if t in LINK_EXACT or t.startswith(LINK_PREFIX):
+            if t in LINK_EXACT or t.startswith(LINK_PREFIX) or data_file:
                 o.link.append(opt)
             elif t in BOTH_EXACT or t.startswith(BOTH_PREFIX):
                 o.compile.append(opt); o.link.append(opt)
             elif t.startswith("-"):
                 o.compile.append(opt)
+            elif os.path.splitext(t)[1].lower() in OBJ_EXT | ARCHIVE_EXT:
+                o.link_inputs.append(resolve_path(t, base))      # object/archive in options
             else:
-                self.warn(loc, f"unexpected token '{t}' in options of {ctx}; ignored")
+                self.stray[t] = self.stray.get(t, 0) + 1
+                if self.stray[t] == 1:
+                    self.warn(loc, f"'{t}' in the options of {ctx} follows no option that "
+                                   "takes a value; ignored (further uses are counted in the summary)")
         return o, d
 
     # ---- tree walk
@@ -2036,6 +2068,13 @@ def main(argv=None) -> int:
         if conv.approx:
             print("  {command=}/{filetype=} conditions kept without checking: " +
                   ", ".join(f"{{{k}=}} x{v}" for k, v in conv.approx.items()), file=err)
+        if conv.spaced:
+            print("  options given their value as the next word (kept together): " +
+                  ", ".join(f"{k} x{v}" for k, v in sorted(conv.spaced.items())), file=err)
+        if conv.stray:
+            print(f"  words in options that follow no option, ignored: {sum(conv.stray.values())} "
+                  f"({', '.join(list(conv.stray)[:5])}{', ...' if len(conv.stray) > 5 else ''})",
+                  file=err)
         if conv._unknown_quals:
             print("  unsupported {qualifiers} (lines kept): " +
                   ", ".join(f"{{{k}}} x{v}" for k, v in conv._unknown_quals.items()), file=err)
