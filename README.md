@@ -16,6 +16,32 @@ add_subdirectory(cmake/ghs)          # or include(cmake/ghs/CMakeLists.txt)
 target_link_libraries(my_app PRIVATE ghs::mylib)
 ```
 
+## One file or one per folder?
+
+By default everything goes into **one generated file**. That's best if the
+`.gpj` files stay the source of truth and you regenerate.
+
+With `--split` you get **one `CMakeLists.txt` next to each `[Library]` /
+`[Program]` .gpj**, which suits a permanent migration where people maintain
+the CMake by hand:
+
+```
+python gpj2cmake.py default.gpj --split -o CMakeLists.txt --dry-run   # see what it writes
+python gpj2cmake.py default.gpj --split -o CMakeLists.txt
+```
+
+- `--output` becomes the top-level file. It defines `ghs_common` and the macro
+  variables, then calls `add_subdirectory()` for each folder.
+- `.gpj` files that share a folder share its `CMakeLists.txt`.
+  `[Project]`/`[Subproject]` levels get no file of their own. Their options
+  are folded into the targets, and their files' options go into the
+  `CMakeLists.txt` of the target that compiles them (source properties are
+  per directory in CMake).
+- Folders outside the top-level file's folder get an explicit binary
+  directory: `add_subdirectory(<path> _gpj/<name>)`.
+- gpj2cmake never overwrites a file it did not generate (checked by the first
+  line). It stops and lists them instead, unless you pass `--force`.
+
 ## What it maps
 
 | gbuild                                   | CMake                                                  |
@@ -53,6 +79,9 @@ Use `--asm-language ASM` if your toolchain has CMake ASM support.
 --absolute           absolute paths instead of ${CMAKE_CURRENT_LIST_DIR}-relative
 --configure-depends  re-run CMake when a .gpj changes
 --standalone NAME    emit cmake_minimum_required + project(NAME)
+--split              one CMakeLists.txt per Library/Program folder (see above)
+--force              overwrite files gpj2cmake did not generate
+--dry-run            list the files that would be written
 --no-env             don't use environment variables for #if / {isdefined}
 ```
 
