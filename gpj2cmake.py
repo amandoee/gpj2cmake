@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -108,6 +108,8 @@ BOTH_EXACT = {"-G", "-g", "-bigendian", "-littleendian", "-fsoft", "-fsingle",
               "-os_dir"}
 BOTH_PREFIX = ("-cpu=", "-sda=", "-fpu=", "-fp=", "-bsp=", "-os_dir=")
 DROPPED_PREFIX = ("-object_dir",)
+# '-opt=value' forms whose value is never rewritten as a file path
+NO_FILE_VALUE = ("-D", "-U", "-I", "-L", "-l", "-cpu=", "-bsp=", "-fpu=", "-fp=", "-sda=")
 BACKSLASH = chr(92)  # CMake owns object placement
 
 
@@ -282,9 +284,34 @@ def to_vars(s: str) -> str:
     return s
 
 
+LISTDIR = "\x01"   # becomes ${CMAKE_CURRENT_LIST_DIR} after escaping
+# Where paths inside the project are written relative to: set by Emitter for
+# the file it is writing (it changes per file with --split).
+PATH_CTX = {"top": None, "outdir": None}
+_PATH_CHARS = r"[^\s\"';,=]*"
+
+
+def to_listdir(s: str) -> str:
+    """Absolute paths inside the project tree, written relative to the CMake
+    file being generated, so the output still works when the tree moves."""
+    top, outdir = PATH_CTX["top"], PATH_CTX["outdir"]
+    if not top or not outdir or top.lower() not in s.lower():
+        return s
+    flags = re.I if os.name == "nt" else 0
+
+    def sub(m):
+        try:
+            rel = os.path.relpath(m.group(0), outdir).replace("\\", "/")
+        except ValueError:
+            return m.group(0)
+        return LISTDIR if rel == "." else LISTDIR + "/" + rel
+    return re.sub(re.escape(top) + r"(?=/|$|[\s\"';,])" + _PATH_CHARS, sub, s, flags=flags)
+
+
 def cm_escape(s: str) -> str:
-    s = to_vars(s)
+    s = to_listdir(to_vars(s))
     s = s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace(";", "\\;")
+    s = s.replace(LISTDIR, "${CMAKE_CURRENT_LIST_DIR}")
     return re.sub(SENT + r"(\w+)" + SENT, r"${\1}", s)
 
 
@@ -921,6 +948,28 @@ class Converter:
             return False
 
     # ---- options
+    def file_value(self, v: str, base: str) -> tuple[str, bool]:
+        """An option value that names a file next to the .gpj becomes an
+        absolute path (CMake compiles from another folder; the emitter writes
+        it relative to the CMake file again). The flag says it is a data file,
+        such as a .bin, which makes the option one for the link step."""
+        if not v or SENT in v:
+            return v, False
+        p = v.replace("\\", "/")
+        if not is_abs(p):
+            if not ("/" in p or "." in p):
+                return v, False                 # a plain word or number
+            near = resolve_path(p, base)
+            if not os.path.exists(near):
+                return v, False
+            p = near
+        elif not os.path.exists(p):
+            return v, False
+        p = norm(p)
+        data = os.path.isfile(p) and os.path.splitext(p)[1].lower() not in (
+            C_EXT | CXX_EXT | ASM_EXT | HDR_EXT)
+        return p, data
+
     def takes_spaced_value(self, opt: str, nxt) -> bool:
         """gbuild passes an option and its value as two words when the option
         is written '-opt value'. Any '-option' without '=' followed by a word
@@ -945,16 +994,14 @@ class Converter:
                 # '--diag_suppress 228', '-opt file.bin': the value is the next word
                 arg = toks[i + 1][0]; i += 1
                 self.spaced[t] = self.spaced.get(t, 0) + 1
-                if SENT not in arg and not is_abs(arg.replace("\\", "/")):
-                    near = resolve_path(arg, base)
-                    if os.path.exists(near) and ("/" in arg or "\\" in arg or "." in arg):
-                        arg = near          # a file: CMake compiles from another folder
-                elif SENT not in arg:
-                    arg = norm(arg)
-                if os.path.isfile(arg) and os.path.splitext(arg)[1].lower() not in (
-                        C_EXT | CXX_EXT | ASM_EXT | HDR_EXT):
-                    data_file = True        # '-opt image.bin': an input for the link step
             i += 1
+            if arg is not None and t not in ("-o", "-D", "-U", "-I", "-L", "-l", "-T"):
+                arg, data_file = self.file_value(arg, base)
+            elif arg is None and t.startswith("-") and "=" in t and \
+                    not t.startswith(NO_FILE_VALUE) and not t.startswith(DROPPED_PREFIX):
+                key, _, val = t.partition("=")
+                val, data_file = self.file_value(val, base)
+                t = key + "=" + val
 
             if t.startswith(":"):
                 key, _, val = t[1:].partition("=")
@@ -1028,6 +1075,12 @@ class Converter:
                 o.compile.append(opt)
             elif os.path.splitext(t)[1].lower() in OBJ_EXT | ARCHIVE_EXT:
                 o.link_inputs.append(resolve_path(t, base))      # object/archive in options
+            elif SENT not in t and os.path.isfile(resolve_path(t, base)):
+                # the GHS driver passes a file it does not compile to the linker
+                o.linker_files.append(resolve_path(t, base))
+                self.note_once("bare:" + os.path.splitext(t)[1].lower(), loc,
+                               f"file {t} in the options of {ctx} is passed to the link step, "
+                               "as the GHS driver does (further files like it are not reported)")
             else:
                 self.stray[t] = self.stray.get(t, 0) + 1
                 if self.stray[t] == 1:
@@ -1458,6 +1511,7 @@ class Emitter:
                  standalone: bool, project_name: str):
         self.c = conv
         self.outdir = norm(os.path.dirname(os.path.abspath(out_file)))
+        PATH_CTX["top"] = None if absolute else conv.top_dir
         self.out_file = norm(os.path.abspath(out_file))
         self.ns = ns
         self.asm_lang = asm_lang
@@ -1520,9 +1574,20 @@ class Emitter:
             self.block("target_link_directories", f"{tname} {vis}", [self.p(x) for x in o.link_dirs])
         elif o.link or o.link_dirs:
             self.w(f"# NOTE: link-only options on a static library have no effect in CMake: "
-                   f"{' '.join(o.link + o.link_dirs)}")
+                   + re.sub(SENT + r"(\w+)" + SENT, r"${\1}",
+                            to_listdir(to_vars(" ".join(o.link + o.link_dirs)))
+                            .replace(LISTDIR, "${CMAKE_CURRENT_LIST_DIR}")))
 
     GENERATED = "# Generated by gpj2cmake"
+
+    @property
+    def outdir(self) -> str:
+        return self._outdir
+
+    @outdir.setter
+    def outdir(self, d: str):
+        self._outdir = d
+        PATH_CTX["outdir"] = d      # in-project paths in option strings follow it
 
     def in_project(self, path: str) -> bool:
         top = self.c.top_dir
@@ -1834,7 +1899,7 @@ class Emitter:
             self.block("target_link_libraries", f"{t.name} PRIVATE", libs)
             lds = t.linker_files + o.linker_files
             if lds:
-                self.w("# Linker directives: the GHS driver takes .ld/.lnk files as plain inputs.")
+                self.w("# Linker directives and other link inputs: the GHS driver takes them as plain files.")
                 self.block("target_link_options", f"{t.name} PRIVATE", [self.p(x) for x in lds])
                 self.block("set_property", f"TARGET {t.name} APPEND PROPERTY LINK_DEPENDS",
                            [self.p(x) for x in lds])

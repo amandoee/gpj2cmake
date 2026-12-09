@@ -641,7 +641,9 @@ def test_output_folder(tmp):
 
 def test_spaced_option_values(tmp):
     """'-opt value' written as two words: numbers and file paths stay with
-    their option; a data file makes it a link option."""
+    their option; a data file makes it a link option. File paths are written
+    relative to the CMake file (also with --split); a bare file in the options
+    goes to the link step, as the GHS driver does."""
     root = os.path.join(tmp, "spaced")
     write(root, "default.gpj", """
         #!gbuild
@@ -649,22 +651,37 @@ def test_spaced_option_values(tmp):
          --diag_suppress 228
          --diag_suppress 223,144
          -rawimport data/fw.bin
+         -extra=data/fw.bin
+         data/img2.bin
          -stack 64
+         -std=c99
          stray_word
         main.c
         """)
     write(root, "main.c", "")
     write(root, "data/fw.bin", "")
+    write(root, "data/img2.bin", "")
     text, err = convert(os.path.join(root, "default.gpj"), os.path.join(root, "out", "CMakeLists.txt"))
     comp = text.split("target_compile_options(", 1)[1].split(")", 1)[0]
     link = text.split("target_link_options(", 1)[1].split(")", 1)[0]
-    for want in ('"SHELL:--diag_suppress 228"', '"SHELL:--diag_suppress 223,144"', '"SHELL:-stack 64"'):
+    for want in ('"SHELL:--diag_suppress 228"', '"SHELL:--diag_suppress 223,144"', '"SHELL:-stack 64"',
+                 '"-std=c99"'):
         assert want in comp, want + "\n" + text
-    fw = os.path.join(root, "data", "fw.bin").replace(os.sep, "/")
-    assert f'"SHELL:-rawimport {fw}"' in link, text
+    for want in ('"SHELL:-rawimport ${CMAKE_CURRENT_LIST_DIR}/../data/fw.bin"',
+                 '"-extra=${CMAKE_CURRENT_LIST_DIR}/../data/fw.bin"'):
+        assert want in link, want + "\n" + text
+    assert 'target_link_options(ghs_common INTERFACE "${CMAKE_CURRENT_LIST_DIR}/../data/img2.bin")' in text, text
+    assert root.replace(os.sep, "/") not in text, text            # nothing absolute
     assert "unexpected token" not in err and err.count("stray_word") == 2, err   # warning + summary
-    assert "--diag_suppress x2" in err, err
-    print("ok  option values written as a separate word")
+    assert "--diag_suppress x2" in err and "is passed to the link step" in err, err
+    # --split: relative to the file that holds it
+    r = subprocess.run([sys.executable, TOOL, "default.gpj", "--split", "-q"],
+                       capture_output=True, text=True, cwd=root)
+    assert r.returncode == 0, r.stderr
+    with open(os.path.join(root, "CMakeLists.txt")) as f:
+        top = f.read()
+    assert '"SHELL:-rawimport ${CMAKE_CURRENT_LIST_DIR}/data/fw.bin"' in top, top
+    print("ok  option values written as a separate word, file paths in options")
 
 
 def have_build_tools():
