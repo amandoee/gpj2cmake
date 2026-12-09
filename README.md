@@ -126,6 +126,15 @@ cmake -G Ninja -B build --toolchain my-ghs.cmake
 The toolchain file is read, not run: `set()` commands are taken in order and
 `if()` blocks are not evaluated (a warning says so).
 
+## Generators: Ninja, Makefiles and Green Hills MULTI
+
+An option with a separate value (`-os_dir <dir>`, `-bsp x`, `--diag_suppress 228`)
+must reach the driver as one pair. Most generators keep it together with
+`SHELL:`, but CMake's Green Hills MULTI generator writes one option per `.gpj` line,
+where gbuild then reports "ignoring option -os_dir since no argument was specified".
+The generated file checks `CMAKE_GENERATOR` and uses `SHELL:` or a one-line option
+as needed, so the same output works with either generator.
+
 ## Options
 
 ```

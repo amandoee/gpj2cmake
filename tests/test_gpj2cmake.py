@@ -230,7 +230,7 @@ def test_ghs_text(tmp):
     checks = [
         'add_library(ghs_common INTERFACE)',
         '"-cpu=cortexr5"',
-        '"SHELL:-bsp generic"',
+        '"${GPJ2CMAKE_SHELL}-bsp generic"',
         'target_link_options(ghs_common INTERFACE',
         '"${GHS_SDK}/include"',
         '"${GHS_SDK}/lib"',
@@ -242,7 +242,7 @@ def test_ghs_text(tmp):
         '"${CMAKE_CURRENT_LIST_DIR}/../drivers/vectors.arm"\n    PROPERTIES LANGUAGE C)',
         'add_executable(fw)',
         'OUTPUT_NAME "fw" SUFFIX ".elf"',
-        '"SHELL:-e __start"',
+        '"${GPJ2CMAKE_SHELL}-e __start"',
         '"-map"',
         'drivers\n    "${CMAKE_CURRENT_LIST_DIR}/../prebuilt/libvendor.a"',
         '"${CMAKE_CURRENT_LIST_DIR}/../firmware/fw.ld"',
@@ -457,7 +457,7 @@ def test_manual_constructs(tmp):
         assert not present, "unexpected:\n  " + "\n  ".join(present) + "\n---\n" + text
 
     # comments, quoting, macro functions, options file
-    has('"SHELL:-bsp generic"', '"DEBUG"', '"NOISY"', '"PATH=C:\\\\tools"',
+    has('"${GPJ2CMAKE_SHELL}-bsp generic"', '"DEBUG"', '"NOISY"', '"PATH=C:\\\\tools"',
         '"${CMAKE_CURRENT_LIST_DIR}/../tools/inc"', '"BSP_generic"', '"FROM_OPTFILE"')
     lacks("Use the generic BSP", "The child program", "my objs", "objs")
     # conditions
@@ -664,10 +664,10 @@ def test_spaced_option_values(tmp):
     text, err = convert(os.path.join(root, "default.gpj"), os.path.join(root, "out", "CMakeLists.txt"))
     comp = text.split("target_compile_options(", 1)[1].split(")", 1)[0]
     link = text.split("target_link_options(", 1)[1].split(")", 1)[0]
-    for want in ('"SHELL:--diag_suppress 228"', '"SHELL:--diag_suppress 223,144"', '"SHELL:-stack 64"',
+    for want in ('"${GPJ2CMAKE_SHELL}--diag_suppress 228"', '"${GPJ2CMAKE_SHELL}--diag_suppress 223,144"', '"${GPJ2CMAKE_SHELL}-stack 64"',
                  '"-std=c99"'):
         assert want in comp, want + "\n" + text
-    for want in ('"SHELL:-rawimport ${CMAKE_CURRENT_LIST_DIR}/../data/fw.bin"',
+    for want in ('"${GPJ2CMAKE_SHELL}-rawimport ${CMAKE_CURRENT_LIST_DIR}/../data/fw.bin"',
                  '"-extra=${CMAKE_CURRENT_LIST_DIR}/../data/fw.bin"'):
         assert want in link, want + "\n" + text
     assert 'target_link_options(ghs_common INTERFACE "${CMAKE_CURRENT_LIST_DIR}/../data/img2.bin")' in text, text
@@ -680,7 +680,7 @@ def test_spaced_option_values(tmp):
     assert r.returncode == 0, r.stderr
     with open(os.path.join(root, "CMakeLists.txt")) as f:
         top = f.read()
-    assert '"SHELL:-rawimport ${CMAKE_CURRENT_LIST_DIR}/data/fw.bin"' in top, top
+    assert '"${GPJ2CMAKE_SHELL}-rawimport ${CMAKE_CURRENT_LIST_DIR}/data/fw.bin"' in top, top
     print("ok  option values written as a separate word, file paths in options")
 
 
@@ -708,6 +708,76 @@ def test_split_external(tmp):
     with open(os.path.join(proj, "CMakeLists.txt")) as f:
         assert 'add_subdirectory("_gpj_external/kernel")' in f.read()
     print("ok  --split keeps targets from outside the project in the output tree")
+
+
+def test_option_values_per_generator(tmp):
+    """'-os_dir <dir>' must reach the compiler as an option plus its value with
+    Ninja (SHELL:, and separate items for per-file options, which have no
+    SHELL: support), and as one '.gpj' line with CMake's Green Hills MULTI
+    generator, which writes one option per line."""
+    if not (shutil.which("cmake") and shutil.which("ninja")):
+        print("skip option values per generator (cmake/ninja missing)")
+        return
+    root = os.path.join(tmp, "pergen")
+    os_dir = os.path.join(root, "os dir").replace(os.sep, "/")
+    write(root, "src/default.gpj", f"""
+        #!gbuild
+        [Program]
+         -os_dir {root.replace(os.sep, "/")}/os
+         --diag_suppress 228
+        main.c
+        sub/sub.gpj
+        """)
+    write(root, "src/sub/sub.gpj", f'#!gbuild\n[Subproject]\n -os_dir "{os_dir}"\n --diag_suppress 223\ns.c\n')
+    write(root, "src/main.c", "")
+    write(root, "src/sub/s.c", "")
+    os.makedirs(os_dir, exist_ok=True)
+    gen = os.path.join(root, "src", "gen")
+    convert(os.path.join(root, "src", "default.gpj"), os.path.join(gen, "CMakeLists.txt"),
+            "--standalone", "t")
+    b = os.path.join(root, "b")
+    r = subprocess.run(["cmake", "-S", gen, "-B", b, "-G", "Ninja"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    with open(os.path.join(b, "build.ninja")) as f:
+        ninja = f.read()
+    assert "SHELL:" not in ninja, ninja
+    assert f'-os_dir "{os_dir}" --diag_suppress 223' in ninja, ninja        # per-file
+    assert "--diag_suppress 228" in ninja, ninja
+
+    help_ = subprocess.run(["cmake", "--help"], capture_output=True, text=True).stdout
+    if "Green Hills MULTI" not in help_:
+        print("ok  option values per generator (Ninja; Green Hills MULTI not available)")
+        return
+    tools = os.path.join(root, "ghs", "comp")
+    for t in ("gbuild", "ccintppc", "cxintppc"):
+        write(tools, t + ".exe", "")
+    t_ = tools.replace(os.sep, "/")
+    write(root, "tc.cmake", f"""
+        set(CMAKE_SYSTEM_NAME GHS-MULTI)
+        set(CMAKE_MAKE_PROGRAM "{t_}/gbuild.exe")
+        set(CMAKE_C_COMPILER "{t_}/ccintppc.exe")
+        set(CMAKE_C_COMPILER_ID GHS)
+        set(CMAKE_C_COMPILER_FORCED TRUE)
+        set(CMAKE_C_COMPILER_ID_RUN TRUE)
+        set(GHS_PRIMARY_TARGET ppc_integrity.tgt)
+        set(GHS_TARGET_PLATFORM integrity)
+        """)
+    bg = os.path.join(root, "bg")
+    r = subprocess.run(["cmake", "-S", gen, "-B", bg, "-G", "Green Hills MULTI", "-T", tools,
+                        "-A", "ppc", "--toolchain", os.path.join(root, "tc.cmake")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    gpjs = ""
+    for dp, _, fs in os.walk(os.path.join(bg, "CMakeFiles")):
+        for f_ in fs:
+            if f_.endswith(".gpj"):
+                with open(os.path.join(dp, f_)) as fh:
+                    gpjs += fh.read()
+    lines = [ln.strip() for ln in gpjs.splitlines()]
+    assert f"-os_dir {root.replace(os.sep, '/')}/os" in lines, gpjs
+    assert f'-os_dir "{os_dir}"' in lines and "--diag_suppress 223" in lines, gpjs
+    assert "-os_dir" not in lines and not any(ln.startswith("SHELL:") for ln in lines), gpjs
+    print("ok  option values per generator (Ninja and Green Hills MULTI)")
 
 
 def have_build_tools():
@@ -811,6 +881,7 @@ if __name__ == "__main__":
         test_output_folder(tmp)
         test_spaced_option_values(tmp)
         test_split_external(tmp)
+        test_option_values_per_generator(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:
