@@ -73,3 +73,7 @@ python tests/test_gpj2cmake.py
 
 This builds a sample tree with CMake + Ninja + host gcc. The sources `#error`
 out if any option lands on the wrong target or file.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
