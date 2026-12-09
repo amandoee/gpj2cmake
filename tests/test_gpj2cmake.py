@@ -780,6 +780,54 @@ def test_option_values_per_generator(tmp):
     print("ok  option values per generator (Ninja and Green Hills MULTI)")
 
 
+def test_os_dir_int178(tmp):
+    """CMake finds only INTEGRITY folders named like int1144 and otherwise writes
+    -os_dir "GHS_OS_DIR-NOT-SPECIFIED" into the Green Hills top project. The
+    output must put the real folder there: found under GHS_OS_ROOT (int178)
+    when the .gpj files have no -os_dir, else the one from the .gpj files."""
+    if not shutil.which("cmake"):
+        print("skip os_dir int178 (cmake missing)")
+        return
+    help_ = subprocess.run(["cmake", "--help"], capture_output=True, text=True).stdout
+    if "Green Hills MULTI" not in help_:
+        print("skip os_dir int178 (Green Hills MULTI generator not available)")
+        return
+    root = os.path.join(tmp, "int178")
+    r_ = root.replace(os.sep, "/")
+    tools = os.path.join(root, "ghs", "comp")
+    for t in ("gbuild", "ccintppc"):
+        write(tools, t + ".exe", "")
+    os.makedirs(os.path.join(root, "ghs", "int178"), exist_ok=True)
+    os.makedirs(os.path.join(root, "mine", "os"), exist_ok=True)
+    write(root, "tc.cmake", f"""
+        set(CMAKE_SYSTEM_NAME GHS-MULTI)
+        set(CMAKE_MAKE_PROGRAM "{r_}/ghs/comp/gbuild.exe")
+        set(CMAKE_C_COMPILER "{r_}/ghs/comp/ccintppc.exe")
+        set(CMAKE_C_COMPILER_ID GHS)
+        set(CMAKE_C_COMPILER_FORCED TRUE)
+        set(CMAKE_C_COMPILER_ID_RUN TRUE)
+        set(GHS_OS_ROOT "{r_}/ghs")
+        """)
+    cases = {"none": ("", f"{r_}/ghs/int178"),
+             "tree": (f" -os_dir {r_}/mine/os\n", f"{r_}/mine/os")}
+    for name, (opt, want) in cases.items():
+        src = os.path.join(root, name)
+        write(src, "default.gpj", f"#!gbuild\n[Program]\n{opt}main.c\n")
+        write(src, "main.c", "")
+        gen = os.path.join(src, "gen")
+        convert(os.path.join(src, "default.gpj"), os.path.join(gen, "CMakeLists.txt"),
+                "--standalone", "t")
+        b = os.path.join(src, "b")
+        r = subprocess.run(["cmake", "-S", gen, "-B", b, "-G", "Green Hills MULTI", "-T", tools,
+                            "-A", "ppc", "--toolchain", os.path.join(root, "tc.cmake")],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+        top = read(os.path.join(b, "t.top.gpj"))
+        assert f'-os_dir "{want}"' in top, (name, top)
+        assert "NOT-SPECIFIED" not in top, (name, top)
+    print("ok  os_dir int178 (Green Hills MULTI top project)")
+
+
 def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
@@ -882,6 +930,7 @@ if __name__ == "__main__":
         test_spaced_option_values(tmp)
         test_split_external(tmp)
         test_option_values_per_generator(tmp)
+        test_os_dir_int178(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:

@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -1737,6 +1737,74 @@ class Emitter:
         self.block("target_link_libraries", f"{common} INTERFACE", self.link_items(c.root_opts, []))
         self.block("target_link_options", f"{common} INTERFACE",
                    [self.p(x) for x in c.root_opts.linker_files])
+        self.w()
+        self.os_dir_block()
+
+    def tree_os_dir(self) -> str | None:
+        """The -os_dir value of the top-level project, if it has one."""
+        for x in self.c.root_opts.compile:
+            if x.startswith("SHELL:-os_dir "):
+                return x[len("SHELL:-os_dir "):].strip().strip('"')
+            if x.startswith("-os_dir="):
+                return x[len("-os_dir="):].strip('"')
+        return None
+
+    def os_dir_block(self):
+        """INTEGRITY compilers need '-os_dir <INTEGRITY folder>' on every compile
+        and link. CMake's Green Hills MULTI generator writes it into its top
+        project from GHS_OS_DIR, but CMake looks only for folders named like
+        int1144: for C:/ghs/int178 it writes -os_dir "GHS_OS_DIR-NOT-SPECIFIED"."""
+        tree = self.tree_os_dir()
+        int_cc = 'CMAKE_C_COMPILER MATCHES "int[^/]*$" OR CMAKE_CXX_COMPILER MATCHES "int[^/]*$"'
+        self.w("# INTEGRITY folder for -os_dir. CMake looks only for folders named like")
+        self.w("# int1144 (not int178); set GHS_OS_DIR in your toolchain file to choose it.")
+        self.w("if(NOT GPJ2CMAKE_OS_DIR)")
+        self.w('  if(GHS_OS_DIR AND IS_DIRECTORY "${GHS_OS_DIR}")')
+        self.w('    set(GPJ2CMAKE_OS_DIR "${GHS_OS_DIR}")')
+        if tree:
+            self.w("  else()")
+            self.w(f'    set(GPJ2CMAKE_OS_DIR "{cm_escape(tree)}")   # -os_dir in the .gpj files')
+        else:
+            self.w('  elseif(DEFINED ENV{GHS_OS_DIR} AND IS_DIRECTORY "$ENV{GHS_OS_DIR}")')
+            self.w('    file(TO_CMAKE_PATH "$ENV{GHS_OS_DIR}" GPJ2CMAKE_OS_DIR)')
+            self.w(f"  elseif({int_cc})")
+            self.w("    if(GHS_OS_ROOT)")
+            self.w('      set(_gpj2cmake_root "${GHS_OS_ROOT}")')
+            self.w("    elseif(CMAKE_HOST_WIN32)")
+            self.w('      set(_gpj2cmake_root "C:/ghs")')
+            self.w("    else()")
+            self.w('      set(_gpj2cmake_root "/usr/ghs")')
+            self.w("    endif()")
+            self.w('    file(GLOB _gpj2cmake_int LIST_DIRECTORIES true "${_gpj2cmake_root}/int*")')
+            self.w("    foreach(_d IN LISTS _gpj2cmake_int)")
+            self.w('      if(IS_DIRECTORY "${_d}")')
+            self.w('        set(GPJ2CMAKE_OS_DIR "${_d}")   # the last one in name order')
+            self.w("      endif()")
+            self.w("    endforeach()")
+        self.w("  endif()")
+        self.w("endif()")
+        self.w('if(CMAKE_GENERATOR MATCHES "^Green Hills" AND GPJ2CMAKE_OS_DIR')
+        self.w('   AND NOT (GHS_OS_DIR AND IS_DIRECTORY "${GHS_OS_DIR}"))')
+        self.w("  # The generator writes -os_dir from GHS_OS_DIR into the top project, which")
+        self.w("  # every target inherits; replace CMake's placeholder with the folder found.")
+        self.w('  message(STATUS "gpj2cmake: GHS_OS_DIR was \'${GHS_OS_DIR}\'; using ${GPJ2CMAKE_OS_DIR}")')
+        self.w('  set(GHS_OS_DIR "${GPJ2CMAKE_OS_DIR}" CACHE PATH "GHS platform OS directory" FORCE)')
+        self.w("endif()")
+        if not tree:
+            self.w(f'if(NOT CMAKE_GENERATOR MATCHES "^Green Hills" AND ({int_cc}))')
+            self.w("  if(GPJ2CMAKE_OS_DIR)")
+            for cmd in ("target_compile_options", "target_link_options"):
+                self.w(f'    {cmd}({self.common} INTERFACE "SHELL:-os_dir \\"${{GPJ2CMAKE_OS_DIR}}\\"")')
+            self.w("  else()")
+            self.w('    message(WARNING "gpj2cmake: no INTEGRITY folder found for -os_dir; set GHS_OS_DIR")')
+            self.w("  endif()")
+            self.w("endif()")
+        self.w('if(CMAKE_GENERATOR MATCHES "^Green Hills" AND NOT GPJ2CMAKE_OS_DIR')
+        self.w('   AND NOT (GHS_OS_DIR AND IS_DIRECTORY "${GHS_OS_DIR}") AND NOT GHS_OS_DIR STREQUAL "IGNORE")')
+        self.w('  message(WARNING "gpj2cmake: GHS_OS_DIR (\'${GHS_OS_DIR}\') is not a folder and no INTEGRITY "')
+        self.w('                  "folder was found: set GHS_OS_DIR in your toolchain file, or gbuild "')
+        self.w('                  "reports \\"Required option(s) missing: -os_dir\\"")')
+        self.w("endif()")
         self.w()
 
     def per_file_block(self, per_file: dict):

@@ -135,6 +135,24 @@ where gbuild then reports "ignoring option -os_dir since no argument was specifi
 The generated file checks `CMAKE_GENERATOR` and uses `SHELL:` or a one-line option
 as needed, so the same output works with either generator.
 
+### The INTEGRITY folder (`-os_dir`)
+
+INTEGRITY compilers need `-os_dir <INTEGRITY folder>` on every compile and link.
+The Green Hills MULTI generator writes it into its top project from `GHS_OS_DIR`,
+but CMake only finds folders named like `int1144`. For `C:/ghs/int178` it writes
+`-os_dir "GHS_OS_DIR-NOT-SPECIFIED"`, and gbuild reports
+"Required option(s) missing: -os_dir". The generated file picks the folder in this order:
+
+1. `GHS_OS_DIR`, if it is a folder (best: set it in your toolchain file);
+2. the `-os_dir` of the top-level `.gpj`, if it has one;
+3. the `GHS_OS_DIR` environment variable;
+4. the last `int*` folder under `GHS_OS_ROOT` (default `C:/ghs`), for an INTEGRITY compiler (`ccint*`).
+
+With the Green Hills MULTI generator it replaces CMake's placeholder in `GHS_OS_DIR`
+(a status line says so). With other generators it adds `-os_dir` to every target
+if the `.gpj` files have none. Check `GHS_BSP_NAME` too: CMake defaults it to
+`sim<arch>` and writes `-bsp` into the top project.
+
 ## Options
 
 ```
