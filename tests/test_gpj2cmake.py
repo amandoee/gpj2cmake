@@ -336,6 +336,166 @@ def test_sample_build(tmp):
     print("ok  sample builds with CMake+Ninja, runs, and rebuilds incrementally")
 
 
+# Constructs from the MULTI build manual, appendix C and the Builder options.
+MANUAL = {
+    "default.gpj": """
+        #!gbuild
+        # My Top Project
+        macro VERSION=6
+        macro DEBUG_LEVEL=1
+        macro BUILD=dbg
+        macro TOOLS=${%expand_path(tools)}
+        defaultBuildOptions=-no_rebuild_for_opt_change
+        defineConfig(Debug dbg debug.gpc)
+        defineConfig(Release rel release.gpc)
+        primaryTarget=v800_standalone.tgt
+        [Project]       # the type line may carry a comment
+        \t-bsp generic           # Use the generic BSP
+        \t-object_dir="my objs"  # Put object files in ./my objs
+        \t-DDEBUG -DNOISY
+        \t-DPATH="C:\\\\tools"
+        \t-I$TOOLS/inc
+        \t-DBSP_${%option_value(-bsp)}
+        \t:optionsFile=opts/common.opt
+        \t{ isdefined(DEBUG_LEVEL) && DEBUG_LEVEL > 0 } -G
+        \t{streq(BUILD, "debug", dbg)} -DSTREQ_OK
+        \t{strprefix(BUILD, de)} -DPREFIX_BAD
+        \t{istarget(v800_standalone)} -DTARGET_OK
+        \t{isundefined(NOPE)} -DUNDEF_OK
+        \t{!isdefined(DEBUG_LEVEL)} -DNEG_BAD
+        \t{config(dbg)} -DCFG_DBG
+        \t{config(rel)} -DCFG_REL
+        \t{comment} -DCOMMENTED
+        # else this is just a comment, not a conditional
+        app/app.gpj        [Program]   # The child program
+        libs/singleton.gpj [Singleton Library]
+        libs/reloc.gpj     [Relocatable Object]
+        libs/util.gpj      [Library]
+        \t:macro=LIBNAME=util
+        readme.txt
+        board.mbs
+        notes.odd
+        """,
+    "debug.gpc": """
+        #!gbuild
+        macro CFGMACRO=dbgvalue
+        [Build Configuration]
+         -DFROM_DEBUG_GPC
+         -DCFG_$CFGMACRO
+        """,
+    "release.gpc": """
+        #!gbuild
+        [Build Configuration]
+         -DFROM_RELEASE_GPC
+        """,
+    "opts/common.opt": """
+        # shared options
+         -DFROM_OPTFILE
+        """,
+    "app/app.gpj": """
+        #!gbuild
+        [Program]
+         -o hello.elf
+         :binDir=bin
+         :outputDir=objs
+         {pass=LINK} -Mx
+         {pass=COMPILE} -Ospeed
+        main.c
+        {VERSION>5} ver5.c
+        {VERSION>9} ver9.c
+        {nobuild} nob.c
+        {optional}{isdefined(SUPPORTS_DSP)} dsp_subsystem.gpj
+        startup.cppasm
+        shape.C
+        select.gpj         [Select One]
+        ref.gpj            [Reference]
+        app.ld
+        """,
+    "app/main.c": "", "app/ver5.c": "", "app/ver9.c": "", "app/nob.c": "",
+    "app/startup.cppasm": "", "app/shape.C": "", "app/app.ld": "",
+    "app/select.gpj": """
+        #!gbuild
+        [Select One]
+        impl.c
+        impl.800
+        impl.arm
+        """,
+    "app/impl.c": "", "app/impl.800": "", "app/impl.arm": "",
+    "app/ref.gpj": """
+        #!gbuild
+        [Reference]
+         :reference=default.gpj;libs/util.gpj
+        """,
+    "libs/util.gpj": """
+        #!gbuild
+        [Library]
+         -DLIBNAME_$LIBNAME
+        util.c
+        """,
+    "libs/util.c": "",
+    "libs/singleton.gpj": "#!gbuild\n[Singleton Library]\nsingle.c\n",
+    "libs/single.c": "",
+    "libs/reloc.gpj": "#!gbuild\n[Relocatable Object]\nreloc.c\n",
+    "libs/reloc.c": "",
+    "readme.txt": "", "board.mbs": "", "notes.odd": "",
+}
+
+
+def test_manual_constructs(tmp):
+    root = os.path.join(tmp, "manual")
+    for k, v in MANUAL.items():
+        write(root, k, v)
+    out = os.path.join(root, "out", "CMakeLists.txt")
+    text, err = convert(os.path.join(root, "default.gpj"), out)
+
+    def has(*items):
+        missing = [x for x in items if x not in text]
+        assert not missing, "missing:\n  " + "\n  ".join(missing) + "\n---\n" + text + err
+
+    def lacks(*items):
+        present = [x for x in items if x in text]
+        assert not present, "unexpected:\n  " + "\n  ".join(present) + "\n---\n" + text
+
+    # comments, quoting, macro functions, options file
+    has('"SHELL:-bsp generic"', '"DEBUG"', '"NOISY"', '"PATH=C:\\\\tools"',
+        '"${CMAKE_CURRENT_LIST_DIR}/../tools/inc"', '"BSP_generic"', '"FROM_OPTFILE"')
+    lacks("Use the generic BSP", "The child program", "my objs", "objs")
+    # conditions
+    has('"-G"', '"STREQ_OK"', '"TARGET_OK"', '"UNDEF_OK"')
+    lacks("PREFIX_BAD", "NEG_BAD", "COMMENTED", "ver9.c", "nob.c", "dsp_subsystem")
+    has("app/ver5.c")
+    # build configurations: first one by default
+    has('"FROM_DEBUG_GPC"', '"CFG_dbgvalue"', '"CFG_DBG"')
+    lacks("FROM_RELEASE_GPC", "CFG_REL")
+    assert "build configuration: Debug (dbg)" in err, err
+    # {pass=}
+    has('target_link_options(hello PRIVATE "-Mx")', 'target_compile_options(hello PRIVATE "-Ospeed")')
+    # :binDir -> output directory; output name
+    has('RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../bin"', 'OUTPUT_NAME "hello" SUFFIX ".elf"')
+    # file types
+    has("app/startup.cppasm", "app/shape.C", "add_library(singleton OBJECT)",
+        "add_library(reloc OBJECT)", '"LIBNAME_util"')
+    has("app/impl.800")
+    lacks("impl.c", "impl.arm", "readme.txt", "board.mbs", "notes.odd")
+    # [Reference] resolves to libs/util.gpj and is linked into the program
+    has("target_link_libraries(hello PRIVATE util)")
+    lacks("set(LIBNAME")
+    assert "[Relocatable Object] converted to an OBJECT library" in err, err
+    for bad in ("not supported", "unhandled", "not found", "cannot evaluate", "unsupported"):
+        assert bad not in err, err
+
+    # --config picks the other configuration
+    text2, err2 = convert(os.path.join(root, "default.gpj"), os.path.join(tmp, "rel.txt"),
+                          "--config", "Release")
+    assert '"FROM_RELEASE_GPC"' in text2 and '"CFG_REL"' in text2, text2
+    assert "FROM_DEBUG_GPC" not in text2 and "CFG_DBG" not in text2
+    r = subprocess.run([sys.executable, TOOL, os.path.join(root, "default.gpj"),
+                        "-o", os.path.join(tmp, "x.txt"), "--config", "nope"],
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and "Debug (dbg), Release (rel)" in r.stderr, r.stderr
+    print("ok  manual constructs (appendix C)")
+
+
 def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
@@ -430,6 +590,7 @@ if __name__ == "__main__":
     tmp = tempfile.mkdtemp(prefix="gpj2cmake-")
     try:
         test_ghs_text(tmp)
+        test_manual_constructs(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:

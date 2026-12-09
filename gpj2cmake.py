@@ -29,28 +29,41 @@ import re
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
 C_EXT = {".c", ".i"}
-CXX_EXT = {".cc", ".cpp", ".cxx", ".c++", ".ii"}  # plus case-sensitive ".C"
+CXX_EXT = {".cc", ".cpp", ".cxx", ".c++", ".ii"}  # compared lower-case; ".C" handled apart
 ASM_EXT = {".s", ".asm", ".arm", ".arm64", ".ppc", ".850", ".800", ".v850",
-           ".rh850", ".68", ".mip", ".tri", ".sx"}
-HDR_EXT = {".h", ".hh", ".hpp", ".hxx", ".inl", ".inc"}
+           ".rh850", ".68", ".mip", ".tri", ".sx", ".cppasm"}
+HDR_EXT = {".h", ".hh", ".hpp", ".hxx", ".h++", ".inl", ".inc"}
 LD_EXT = {".ld", ".lnk"}
 OBJ_EXT = {".o", ".obj"}
 ARCHIVE_EXT = {".a", ".lib"}
+# Listed in projects but never compiled: board setup, connections, MULTI
+# scripts, INTEGRITY files, build configs, options files, documentation.
+NOBUILD_EXT = {".mbs", ".dbs", ".con", ".rc", ".irc", ".prc", ".bsp", ".int", ".gpc",
+               ".opt", ".pdf", ".txt", ".md", ".htm", ".html", ".doc", ".docx"}
 
 TYPE_MAP = {
+    # project files (appendix C, "File Types")
     "program": "program",
     "library": "library",
+    "merged library": "library",
+    "singleton library": "singleton",
+    "relocatable object": "relobj",
     "shared object": "shared",
     "dll": "shared",
     "project": "group",
     "subproject": "group",
     "container": "group",
     "select one": "select",
+    "reference": "reference",
+    "auto include": "auto",
+    "integrity application": "integrity",
+    "build configuration": "ignore",
+    # source, object and other files
     "c": "c",
     "c++": "cxx",
     "cxx": "cxx",
@@ -60,11 +73,25 @@ TYPE_MAP = {
     "assembler": "asm",
     "linker directives": "ld",
     "header": "header",
+    "object": "obj",
+    "object file": "obj",
+    "prebuilt library": "obj",
+    "linker raw file": "raw",
     "text": "ignore",
     "doc": "ignore",
-    "object file": "obj",
-    "object": "obj",
+    "portable document format": "ignore",
+    "board setup": "ignore",
+    "target connections": "ignore",
+    "script": "ignore",
+    "bsp description": "ignore",
+    "integrate file": "ignore",
+    "integrate": "ignore",
 }
+PROJECT_KINDS = {"program", "library", "singleton", "relobj", "shared", "group", "select",
+                 "reference", "auto", "integrity"}
+TARGET_KINDS = {"program", "library", "singleton", "relobj", "shared"}
+LIB_KINDS = {"library", "singleton", "relobj", "shared"}
+OBJECT_KINDS = {"singleton", "relobj"}   # emitted as add_library(OBJECT)
 
 # Driver options that take their value as the next token.
 TWO_TOKEN = {"-o", "-I", "-D", "-U", "-L", "-l", "-bsp", "-os_dir", "-e", "-T",
@@ -105,15 +132,34 @@ def resolve_path(p: str, base: str) -> str:
     return norm(posixpath.join(base, p))
 
 
+def strip_comment(s: str) -> str:
+    """Drop a '#' comment: a '#' outside double quotes, at the start or after
+    whitespace, comments out the rest of the line (appendix C)."""
+    inq = False
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if inq and ch == "\\" and i + 1 < len(s):
+            i += 2
+            continue
+        if ch == '"':
+            inq = not inq
+        elif ch == "#" and not inq and (i == 0 or s[i - 1].isspace()):
+            return s[:i].rstrip()
+        i += 1
+    return s
+
+
 def tokenize(s: str) -> list[str]:
-    """Split on whitespace; "..." groups and is removed; \\" is a literal quote.
-    Other backslashes are kept (Windows paths)."""
+    """Split on whitespace; "..." groups (quotes removed). Inside quotes a
+    doubled backslash is one backslash, as gbuild requires. A backslash before
+    a quote is a literal quote. Other backslashes are kept (Windows paths)."""
     toks, cur, inq, have = [], [], False, False
     i = 0
     while i < len(s):
         ch = s[i]
-        if ch == "\\" and i + 1 < len(s) and s[i + 1] == '"':
-            cur.append('"'); have = True; i += 2; continue
+        if ch == "\\" and i + 1 < len(s) and (s[i + 1] == '"' or (inq and s[i + 1] == "\\")):
+            cur.append(s[i + 1]); have = True; i += 2; continue
         if ch == '"':
             inq = not inq; have = True; i += 1; continue
         if ch.isspace() and not inq:
@@ -127,6 +173,7 @@ def tokenize(s: str) -> list[str]:
 
 
 MACRO_RE = re.compile(r"\$(?:\{(\w+)\}|\((\w+)\)|(\w+))")
+FUNC_RE = re.compile(r"\$\{%(\w+)\(([^()]*)\)\}")   # ${%expand_path(..)}, ${%option_value(..)}
 
 
 def cm_escape(s: str) -> str:
@@ -172,6 +219,8 @@ class Directives:
     """Per-node settings that are not inherited by children."""
     output: str | None = None
     source_dirs: list = field(default_factory=list)  # :sourceDir search path
+    select: list = field(default_factory=list)       # :select extension priority
+    reference: str | None = None                     # :reference=a;b;c
     output_dir: str | None = None
     commands: list = field(default_factory=list)  # (kind, text)
 
@@ -215,6 +264,7 @@ class Target:
     deps: list = field(default_factory=list)       # Target objects
     commands: list = field(default_factory=list)
     output_file: str | None = None
+    no_common: bool = False   # inside a [Reference]: no inherited options at all
 
 
 # --------------------------------------------------------------------------
@@ -240,6 +290,14 @@ class Converter:
         self.imported: list[str] = []           # names from 'import' lines
         self.optional_missing: list[str] = []   # {optional} entries whose file is absent
         self._unknown_quals: dict[str, int] = {}
+        self.want_config: str | None = None      # --config
+        self.configs: list[tuple] = []           # defineConfig (descriptive, short)
+        self.current_config: str | None = None   # short name of the active one
+        self.opt_values: dict[str, str] = {}     # for ${%option_value(-opt)}
+        self.approx: dict[str, int] = {}         # {command=}/{filetype=} kept as-is
+        self.select_skipped = 0
+        self.pending_refs: list[tuple] = []
+        self._noted: set[str] = set()
 
     # ---- diagnostics
     def warn(self, loc: str, msg: str):
@@ -247,6 +305,20 @@ class Converter:
 
     # ---- macros
     def expand(self, s: str, macros: dict, loc: str) -> str:
+        def func(m):
+            name, arg = m.group(1), self.expand(m.group(2), macros, loc).strip().strip('"')
+            if name == "expand_path":   # relative to the Top Project's folder
+                return resolve_path(arg, self.top_dir)
+            if name == "option_value":
+                if arg in self.opt_values:
+                    return self.opt_values[arg]
+                self.warn(loc, f"${{%option_value({arg})}}: {arg} is not set above this point; "
+                               "expanded to an empty string")
+                return ""
+            self.warn(loc, f"unknown macro function %{name}(); left as is")
+            return m.group(0)
+        s = FUNC_RE.sub(func, s)
+
         def rep(m):
             name = m.group(1) or m.group(2) or m.group(3)
             if name in macros:
@@ -263,31 +335,67 @@ class Converter:
         raise Unknown(name)
 
     # ---- conditionals:  #if expr   and   {isdefined(X)} line prefixes
-    def eval_if(self, expr: str, macros: dict) -> bool:
-        toks = re.findall(r'\s*(defined\b|\(|\)|&&|\|\||==|!=|!|"(?:[^"\\]|\\.)*"|'
-                          r'\$\{\w+\}|\$\(\w+\)|\$\w+|[^\s()!=&|"]+)', expr)
-        pos = 0
+    EXPR_TOK = re.compile(r'\s*(\d+|"(?:[^"\\]|\\.)*"|\$\{\w+\}|\$\(\w+\)|\$\w+|[A-Za-z_]\w*'
+                          r'|&&|\|\||==|!=|>=|<=|[<>!(),])')
 
-        def peek():
-            return toks[pos] if pos < len(toks) else None
+    def eval_expr(self, expr: str, macros: dict) -> bool:
+        """A gbuild condition expression (appendix C, "Valid Conditions"):
+        macros (bare C identifiers or $NAME), unsigned integers, "strings",
+        ! && ||, == != < > <= >=, and isdefined(), isundefined(), istarget(),
+        streq(), strprefix() (plus defined() for #if). Raises Unknown when the
+        result depends on something we do not know."""
+        toks, pos = [], 0
+        while expr[pos:].strip():
+            m = self.EXPR_TOK.match(expr, pos)
+            if not m:
+                raise Unknown(f"cannot parse '{expr[pos:].strip()}'")
+            toks.append(m.group(1))
+            pos = m.end()
+        i = 0
 
-        def take():
-            nonlocal pos
-            pos += 1
-            return toks[pos - 1]
-
-        def value(t):
-            if t.startswith('"'):
-                return t[1:-1]
-            m = MACRO_RE.fullmatch(t)
-            if m:
-                return self.macro_value(m.group(1) or m.group(2) or m.group(3), macros)
-            if t in macros:
-                return macros[t]
-            return t
+        def B(b):
+            return "1" if b else "0"
 
         def truthy(v):
-            return v not in ("", "0", "false", "FALSE")
+            return v not in ("", "0")
+
+        def peek():
+            return toks[i] if i < len(toks) else None
+
+        def take():
+            nonlocal i
+            if i >= len(toks):
+                raise Unknown("unexpected end of expression")
+            i += 1
+            return toks[i - 1]
+
+        def defined(name):
+            return name in macros or (self.use_env and name in os.environ)
+
+        def name_of(t):          # a macro NAME argument
+            return t[1:-1] if t.startswith('"') else t.lstrip("$").strip("{}()")
+
+        def literal(t):          # a string argument
+            if t.startswith('"'):
+                return t[1:-1].replace('\\"', '"')
+            if t.startswith("$"):
+                return self.macro_value(name_of(t), macros)
+            return t
+
+        def args():
+            if take() != "(":
+                raise Unknown("expected (")
+            out = []
+            if peek() == ")":
+                take()
+                return out
+            while True:
+                out.append(take())
+                t = take()
+                if t == ")":
+                    return out
+                if t != ",":
+                    raise Unknown("expected , or )")
 
         def primary():
             t = take()
@@ -296,75 +404,131 @@ class Converter:
                 if take() != ")":
                     raise Unknown("missing )")
                 return v
-            if t == "defined":
-                if peek() == "(":
-                    take(); name = take(); take()
-                else:
-                    name = take()
-                name = name.lstrip("$").strip("{}()")
-                return "1" if (name in macros or (self.use_env and name in os.environ)) else "0"
-            return value(t)
+            if t.startswith('"'):
+                return literal(t)
+            if t.isdigit():
+                return t
+            if t.startswith("$"):
+                return self.macro_value(name_of(t), macros)
+            if t in ("isdefined", "defined", "isundefined", "istarget", "streq", "strprefix") \
+                    and peek() == "(":
+                a = args()
+                if not a:
+                    raise Unknown(f"{t}() needs an argument")
+                if t in ("isdefined", "defined"):
+                    return B(defined(name_of(a[0])))
+                if t == "isundefined":
+                    return B(not defined(name_of(a[0])))
+                if t == "istarget":
+                    if not self.primary_target:
+                        raise Unknown("istarget() but no primaryTarget")
+                    tgt = re.sub(r"\.tgt$", "", posixpath.basename(self.primary_target.replace("\\", "/")),
+                                 flags=re.I)
+                    return B(tgt.lower() == literal(a[0]).lower())
+                n = name_of(a[0])
+                if not defined(n):
+                    return "0"
+                v = self.macro_value(n, macros)
+                strs = [literal(x) for x in a[1:]]
+                return B(v in strs) if t == "streq" else B(any(v.startswith(x) for x in strs))
+            if t == "defined":   # '#if defined NAME'
+                return B(defined(name_of(take())))
+            if re.fullmatch(r"[A-Za-z_]\w*", t):
+                return self.macro_value(t, macros)
+            raise Unknown(f"unexpected '{t}'")
 
         def cmp():
             a = primary()
-            if peek() in ("==", "!="):
-                op = take(); b = primary()
-                return "1" if ((a == b) == (op == "==")) else "0"
+            if peek() in ("==", "!=", ">", "<", ">=", "<="):
+                op, b = take(), None
+                b = primary()
+                if a.isdigit() and b.isdigit():
+                    x, y = int(a), int(b)
+                elif op in ("==", "!="):
+                    x, y = a, b
+                else:
+                    raise Unknown(f"'{a} {op} {b}' compares non-numbers")
+                return B({"==": x == y, "!=": x != y, ">": x > y, "<": x < y,
+                          ">=": x >= y, "<=": x <= y}[op])
             return a
 
         def unary():
             if peek() == "!":
                 take()
-                return "0" if truthy(unary()) else "1"
+                return B(not truthy(unary()))
             return cmp()
 
         def andx():
             v = unary()
             while peek() == "&&":
-                take(); r = unary()
-                v = "1" if truthy(v) and truthy(r) else "0"
+                take()
+                r = unary()
+                v = B(truthy(v) and truthy(r))
             return v
 
         def orx():
             v = andx()
             while peek() == "||":
-                take(); r = andx()
-                v = "1" if truthy(v) or truthy(r) else "0"
+                take()
+                r = andx()
+                v = B(truthy(v) or truthy(r))
             return v
 
         if not toks:
             raise Unknown("empty expression")
         result = truthy(orx())
-        if pos != len(toks):
-            raise Unknown("trailing tokens")
+        if i != len(toks):
+            raise Unknown(f"unexpected '{toks[i]}'")
         return result
 
-    def eval_brace(self, cond: str, macros: dict, loc: str) -> bool:
-        neg = cond.startswith("!")
-        body = cond[1:].strip() if neg else cond
-        if body.startswith("optgroup="):
-            return True
-        if body == "comment":
-            return neg
-        m = re.fullmatch(r"isdefined\(\s*\$?\{?(\w+)\}?\s*\)", body)
-        if m:
-            name = m.group(1)
-            r = name in macros or (self.use_env and name in os.environ)
-            return r != neg
-        m = re.fullmatch(r"streq\((.*),(.*)\)", body)
-        if m:
-            try:
-                a, b = (self.expand_strict(x.strip().strip('"'), macros) for x in m.groups())
-                return (a == b) != neg
-            except Unknown as e:
-                self.warn(loc, f"cannot evaluate {{{cond}}} (unknown macro {e}); treated as false")
-                return False
-        key = re.split(r"[(=\s]", body, maxsplit=1)[0]
-        if key not in self._unknown_quals:
-            self.warn(loc, f"unsupported line qualifier {{{cond}}}; line kept "
-                           f"(further uses are counted in the summary)")
-        self._unknown_quals[key] = self._unknown_quals.get(key, 0) + 1
-        return True
+    def eval_if(self, expr: str, macros: dict) -> bool:
+        return self.eval_expr(expr, macros)
+
+    def eval_quals(self, quals: list, macros: dict, loc: str):
+        """The {...} qualifiers in front of one line. Returns (include,
+        optional, passes): include=False drops the line, optional marks a file
+        that may be missing, passes is the {pass=...} set or None."""
+        include, optional, passes = True, False, None
+        for q in quals:
+            low = q.lower()
+            if low == "optional":
+                optional = True        # on an option: kept (target support is not checked)
+            elif low in ("comment", "nobuild"):
+                include = False
+            elif low in ("rebuild", "selectone_optional", "selectone_required") \
+                    or low.startswith("optgroup="):
+                pass
+            elif low.startswith("pass="):
+                passes = {x.upper() for x in re.split(r"[\s,]+", q[5:]) if x}
+            elif low.startswith(("command=", "filetype=")):
+                key = q.split("=")[0]
+                self.approx[key] = self.approx.get(key, 0) + 1
+            elif re.fullmatch(r"config\(\s*\w+\s*\)", q, re.I):
+                short = re.search(r"\(\s*(\w+)", q).group(1)
+                if not (self.current_config and short.lower() == self.current_config.lower()):
+                    include = False
+            else:
+                try:
+                    if not self.eval_expr(q, macros):
+                        include = False
+                except Unknown as e:
+                    key = re.split(r"[(=\s]", q, maxsplit=1)[0]
+                    if re.fullmatch(r"[A-Za-z_]\w*", q.strip()) and key not in ("isdefined",):
+                        # a bare word: most likely a qualifier this tool does not know
+                        if key not in self._unknown_quals:
+                            self.warn(loc, f"unsupported line qualifier {{{q}}}; line kept "
+                                           "(further uses are counted in the summary)")
+                        self._unknown_quals[key] = self._unknown_quals.get(key, 0) + 1
+                        continue
+                    self.warn(loc, f"cannot evaluate {{{q}}} ({e}); treated as false "
+                                   "(pass -m NAME=VALUE to decide it)")
+                    include = False
+        return include, optional, passes
+
+    def note_once(self, key: str, loc: str, msg: str):
+        if key not in self._noted:
+            self._noted.add(key)
+            self.warn(loc, msg)
 
     def expand_strict(self, s: str, macros: dict) -> str:
         return MACRO_RE.sub(lambda m: self.macro_value(m.group(1) or m.group(2) or m.group(3), macros), s)
@@ -378,6 +542,7 @@ class Converter:
             raise SystemExit(f"error: cannot read {path}: {e}")
         rel = os.path.relpath(path).replace(os.sep, "/")
         header_type, header_tokens, entries = None, [], []
+        cfg_tokens: list = []   # from the build configuration file, applied first
         conds: list[list] = []  # [active, taken, parent_active]
 
         def active():
@@ -385,16 +550,14 @@ class Converter:
 
         for lineno, line in enumerate(lines, 1):
             loc = f"{rel}:{lineno}"
-            s = line.strip()
-            if not s:
+            raw = line.strip()
+            if not raw:
                 continue
-            if s.startswith("#"):
-                m = re.match(r"#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", s)
-                if not m:
-                    if not s.startswith("#!") and re.match(r"#\s*include\b", s):
-                        self.warn(loc, "#include in .gpj is not supported; ignored")
-                    continue  # comment or #!gbuild
-                kw, rest = m.group(1), m.group(2).strip()
+            # '#if' family (not in appendix C, but used in some trees); written
+            # without a space so that a comment such as "# else ..." stays a comment
+            m = re.match(r"#(if|ifdef|ifndef|elif|else|endif)\b(.*)", raw)
+            if m:
+                kw, rest = m.group(1), strip_comment(m.group(2)).strip()
                 if kw in ("if", "ifdef", "ifndef"):
                     parent = active()
                     if kw == "ifdef":
@@ -422,66 +585,174 @@ class Converter:
                     else:
                         self.warn(loc, "#endif without #if")
                 continue
+            if raw.startswith("#"):
+                if re.match(r"#\s*include\b", raw):
+                    self.warn(loc, "#include in .gpj is not supported; ignored")
+                continue            # comment, or the #!gbuild line
             if not active():
                 continue
+            s = strip_comment(line).strip()
+            if not s:
+                continue
 
-            skip = optional = False
+            quals = []
             while True:
                 m = re.match(r"\{([^}]*)\}\s*", s)
                 if not m:
                     break
+                quals.append(m.group(1).strip())
                 s = s[m.end():]
-                q = m.group(1).strip()
-                if q == "optional":
-                    optional = True
-                elif not self.eval_brace(q, macros, loc):
-                    skip = True
-            if skip or not s:
+            include, optional, passes = self.eval_quals(quals, macros, loc)
+            if not include or not s:
                 continue
 
             indented = line[:1] in (" ", "\t")
-            m = re.match(r"macro\s+(\w+)\s*=?\s*(.*)$", s)
-            if m:
-                val = m.group(2).strip()
-                if len(val) >= 2 and val[0] == val[-1] == '"':
-                    val = val[1:-1]
-                macros[m.group(1)] = self.expand(val, macros, loc)
-                continue
-            m = re.match(r"import\s+(.+)$", s)
-            if m:
-                # import NAME: an environment variable used as a macro. Unknown
-                # macros already become CMake variables defaulting to $ENV{NAME}.
-                for name in re.split(r"[\s,]+", m.group(1).strip()):
-                    if name and name not in self.imported:
-                        self.imported.append(name)
-                continue
-            m = re.match(r"([A-Za-z_]\w*)\s*=\s*(.*)$", s)
-            if m and not indented:
-                key, val = m.group(1), m.group(2).strip()
-                if key == "primaryTarget":
-                    self.primary_target = self.primary_target or val
-                else:
-                    self.settings.setdefault(key, self.expand(val, macros, loc))
-                continue
-            if re.match(r"defineConfig\b", s):
-                self.warn(loc, "'defineConfig' is not supported; ignored")
-                continue
-            hm = re.fullmatch(r"\[([^\]]+)\]", s)
-            if hm and not entries and header_type is None and not header_tokens:
-                header_type = hm.group(1).strip()
-                continue
+            if not indented:
+                m = re.match(r"macro\s+(\w+)\s*=\s*(.*)$", s)
+                if m:
+                    val = m.group(2).strip()
+                    if len(val) >= 2 and val[0] == val[-1] == '"':
+                        val = val[1:-1]
+                    macros[m.group(1)] = self.expand(val, macros, loc)
+                    continue
+                m = re.match(r"import\s+(.+)$", s)
+                if m:
+                    # import NAME: an environment variable used as a macro. Unknown
+                    # macros already become CMake variables defaulting to $ENV{NAME}.
+                    for name in re.split(r"[\s,]+", m.group(1).strip()):
+                        if name and name not in self.imported:
+                            self.imported.append(name)
+                    continue
+                m = re.match(r"defineConfig\s*\((.*)\)\s*$", s)
+                if m:
+                    self.define_config(tokenize(m.group(1)), macros, cfg_tokens, loc)
+                    continue
+                m = re.match(r"([A-Za-z_]\w*)\s*=\s*(.*)$", s)
+                if m:
+                    key, val = m.group(1), self.expand(m.group(2).strip(), macros, loc)
+                    if key == "primaryTarget":
+                        self.primary_target = self.primary_target or val
+                    else:
+                        self.settings.setdefault(key, val)
+                        if key == "externalDepends":
+                            self.warn(loc, "externalDepends: libraries built by that other project "
+                                           "tree are not converted; -l references to them stay plain "
+                                           "library names (convert that tree separately)")
+                        elif key == "customization":
+                            self.warn(loc, f"customization file {val}: macros defined there are not "
+                                           "read; pass them with -m NAME=VALUE")
+                    continue
+                hm = re.fullmatch(r"\[([^\]]+)\]", s)
+                if hm and not entries and header_type is None and not header_tokens:
+                    header_type = hm.group(1).strip()
+                    continue
             if indented or s[0] in "-:":
-                toks = [(self.expand(t, macros, loc), loc) for t in tokenize(s)]
+                toks = self.option_tokens(s, macros, entries[-1].macros if entries else macros,
+                                          loc, passes)
                 (entries[-1].tokens if entries else header_tokens).extend(toks)
                 continue
-            m = re.match(r'("[^"]*"|\S+)\s*(?:\[([^\]]+)\])?\s*(.*)$', s)
-            name = m.group(1).strip('"')
-            toks = [(self.expand(t, macros, loc), loc) for t in tokenize(m.group(3))]
-            entries.append(Entry(self.expand(name, macros, loc), m.group(2), toks, lineno, dict(macros),
-                                 optional))
+            m = re.match(r'("(?:[^"\\]|\\.)*"|\S+)\s*(?:\[([^\]]+)\])?\s*(.*)$', s)
+            name = tokenize(m.group(1))[0] if m.group(1) else m.group(1)
+            toks = self.option_tokens(m.group(3), macros, macros, loc, passes) if m.group(3) else []
+            entries.append(Entry(self.expand(name, macros, loc), m.group(2), toks, lineno,
+                                 dict(macros), optional))
         if conds:
             self.warn(rel, "unterminated #if")
-        return GpjFile(path, header_type, header_tokens, entries)
+        return GpjFile(path, header_type, cfg_tokens + header_tokens, entries)
+
+    def option_tokens(self, text: str, macros: dict, macro_target: dict, loc: str, passes):
+        """Tokens of one options line as (token, loc, passes). :macro=K=V defines
+        a macro (for the child it is set on); :optionsFile= is read in place."""
+        out = []
+        for raw in tokenize(text):
+            t = self.expand(raw, macros, loc)
+            m = re.match(r":macro=(\w+)=(.*)$", t, re.S)
+            if m:
+                macro_target[m.group(1)] = m.group(2)
+                continue
+            m = re.match(r":optionsFile=(.+)$", t, re.I | re.S)
+            if m:
+                out.extend(self.read_options_file(m.group(1), macros, loc, passes))
+                continue
+            out.append((t, loc, passes))
+        # remember string option values for ${%option_value(-opt)}
+        for k, (t, _, _) in enumerate(out):
+            if t.startswith("-") and "=" in t:
+                self.opt_values[t.split("=", 1)[0]] = t.split("=", 1)[1]
+            elif t in TWO_TOKEN and k + 1 < len(out):
+                self.opt_values[t] = out[k + 1][0]
+        return out
+
+    def read_options_file(self, fname: str, macros: dict, loc: str, passes) -> list:
+        """:optionsFile=file (relative to the Top Project): one option per
+        indented line, or a linker directives file per unindented line."""
+        if SENT in fname:
+            self.warn(loc, f":optionsFile={fname.replace(SENT, '$')}: unresolved macro, file not "
+                           "read (pass it with -m NAME=VALUE)")
+            return []
+        path = resolve_path(fname, self.top_dir)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            self.warn(loc, f":optionsFile={fname}: file not found ({path})")
+            return []
+        if path not in self.gpj_files:
+            self.gpj_files.append(path)     # also a configure dependency
+        rel = os.path.relpath(path).replace(os.sep, "/")
+        out = []
+        for n, line in enumerate(lines, 1):
+            oloc = f"{rel}:{n}"
+            s = strip_comment(line)
+            if not s.strip() or line.lstrip().startswith("#"):
+                continue
+            body = s.strip()
+            quals = []
+            while True:
+                m = re.match(r"\{([^}]*)\}\s*", body)
+                if not m:
+                    break
+                quals.append(m.group(1).strip())
+                body = body[m.end():]
+            include, _, p2 = self.eval_quals(quals, macros, oloc)
+            if not include or not body:
+                continue
+            if line[:1] in (" ", "\t"):
+                out.extend(self.option_tokens(body, macros, macros, oloc, p2 or passes))
+            else:
+                ld = self.expand(tokenize(body)[0], macros, oloc)
+                near = resolve_path(ld, posixpath.dirname(path))
+                out.append((near if os.path.exists(near) else ld, oloc, p2 or passes))
+        return out
+
+    def define_config(self, parts: list, macros: dict, header_tokens: list, loc: str):
+        """defineConfig(Descriptive short file.gpc): the first one (or --config)
+        is used; its .gpc options and macros apply to the whole project."""
+        if len(parts) < 2:
+            self.warn(loc, "malformed defineConfig; ignored")
+            return
+        desc, short, gpc = parts[0], parts[1], (parts[2] if len(parts) > 2 else "")
+        self.configs.append((desc, short))
+        want = self.want_config
+        if self.current_config is not None:
+            return
+        if want and want.lower() not in (desc.lower(), short.lower()):
+            return
+        self.current_config = short
+        macros["__CURRCFG"] = short
+        if not gpc:
+            return
+        gpath = resolve_path(self.expand(gpc, macros, loc), self.top_dir)
+        if not os.path.isfile(gpath):
+            self.warn(loc, f"build configuration file {gpc} not found ({gpath})")
+            return
+        if gpath not in self.gpj_files:
+            self.gpj_files.append(gpath)
+        cfg = self.parse(gpath, macros)      # its macros land in `macros`
+        header_tokens.extend(cfg.header_tokens)
+        for e in cfg.entries:
+            self.warn(f"{os.path.relpath(gpath)}:{e.lineno}",
+                      f"unexpected entry '{e.name}' in a build configuration file; ignored")
 
     def _cond(self, expr: str, macros: dict, loc: str) -> bool:
         try:
@@ -496,7 +767,7 @@ class Converter:
         o, d = Opts(), Directives()
         i = 0
         while i < len(toks):
-            t, loc = toks[i]
+            t, loc, passes = toks[i]
             arg = None
             if t in TWO_TOKEN and i + 1 < len(toks):
                 arg = toks[i + 1][0]; i += 1
@@ -511,10 +782,16 @@ class Converter:
                     d.source_dirs.append(resolve_path(val, self.top_dir))
                 elif k == "outputname":
                     d.output = val
-                elif k == "outputdir":
+                elif k == "bindir":           # final outputs, relative to the Top Project
+                    d.output_dir = resolve_path(val, self.top_dir)
+                elif k == "bindirrelative":   # final outputs, relative to this .gpj
                     d.output_dir = resolve_path(val, base)
+                elif k == "select":
+                    d.select += [x.strip().lstrip(".").lower() for x in val.split(",") if x.strip()]
+                elif k == "reference":
+                    d.reference = val
                 elif k in ("preexec", "preexecshell", "postexec", "postexecshell",
-                           "preexecsafe", "postexecsafe"):
+                           "preexecsafe", "postexecsafe", "preexecshellsafe", "postexecshellsafe"):
                     d.commands.append((k, val))
                 else:
                     self.dropped[":" + key] = self.dropped.get(":" + key, 0) + 1
@@ -549,6 +826,17 @@ class Converter:
                 o.linker_files.append(resolve_path(t, base)); continue
 
             opt = f"SHELL:{t} {arg}" if arg is not None else t
+            if passes and "ALL" not in passes:    # {pass=COMPILE|LINK|...}
+                if "LINK" in passes and "COMPILE" not in passes:
+                    o.link.append(opt)
+                elif "COMPILE" in passes and "LINK" not in passes:
+                    o.compile.append(opt)
+                elif "COMPILE" in passes:
+                    o.compile.append(opt); o.link.append(opt)
+                else:
+                    key = "{pass=" + ",".join(sorted(passes)) + "}"
+                    self.dropped[key] = self.dropped.get(key, 0) + 1
+                continue
             if t in LINK_EXACT or t.startswith(LINK_PREFIX):
                 o.link.append(opt)
             elif t in BOTH_EXACT or t.startswith(BOTH_PREFIX):
@@ -560,22 +848,28 @@ class Converter:
         return o, d
 
     # ---- tree walk
-    def entry_kind(self, name: str, declared: str | None, loc: str) -> str:
+    def entry_kind(self, name: str, declared: str | None, loc: str, macros: dict) -> str:
+        """gpj (any project), auto, c, cxx, asm, header, ld, obj, raw, ignore or
+        text (no default type: gbuild treats it as [Text] and does not build it)."""
         if declared:
             k = declared.strip().lower()
-            if k in TYPE_MAP and TYPE_MAP[k] is not None:
-                return TYPE_MAP[k]
-            if k not in TYPE_MAP:
+            kk = TYPE_MAP.get(k, "?")
+            if kk in PROJECT_KINDS:
+                return "auto" if kk == "auto" else "gpj"
+            if kk not in ("?", None):
+                return kk
+            if kk == "?":
                 if name.lower().endswith(".gpj"):
-                    self.warn(loc, f"project type [{declared}] not supported; treated as [Subproject]")
-                    return "group"
+                    return "gpj"
                 self.warn(loc, f"file type [{declared}] unknown; inferred from extension")
         ext = os.path.splitext(name)[1]
         if ext == ".C":
-            return "cxx"
+            return "c" if macros.get("GHS_IGNORE_CAPS_FOR_C_FILE_EXT") == "1" else "cxx"
         ext = ext.lower()
         if ext == ".gpj":
             return "gpj"
+        if ext == ".auto":
+            return "auto"
         if ext in C_EXT:
             return "c"
         if ext in CXX_EXT:
@@ -588,7 +882,9 @@ class Converter:
             return "ld"
         if ext in OBJ_EXT or ext in ARCHIVE_EXT:
             return "obj"
-        return "other"
+        if ext in NOBUILD_EXT:
+            return "ignore"
+        return "text"
 
     def unique_name(self, base: str) -> str:
         base = re.sub(r"[^A-Za-z0-9_.+-]", "_", base) or "target"
@@ -603,9 +899,18 @@ class Converter:
         self.top_dir = posixpath.dirname(top)
         self.walk(top, None, Opts(), None, Directives(), None, dict(self.cli_macros),
                   is_root=True, loc=os.path.relpath(top).replace(os.sep, "/"))
+        while self.pending_refs:
+            dest, target, macros, loc = self.pending_refs.pop(0)
+            done = self.targets.get(norm(dest))
+            if done is not None:
+                if target is not None and done.kind != "program" and done not in target.deps:
+                    target.deps.append(done)
+                continue
+            self.walk(dest, None, Opts(), Opts() if target is not None else None, Directives(),
+                      target, macros, loc=loc, no_common=True)
 
     def walk(self, path, declared, full: Opts, below: Opts | None, ref_d: Directives,
-             target: Target | None, macros: dict, is_root=False, loc=""):
+             target: Target | None, macros: dict, is_root=False, loc="", no_common=False):
         path = norm(path)
         if path in self._stack:
             self.warn(loc, f"recursive reference to {os.path.relpath(path)}; skipped")
@@ -617,11 +922,70 @@ class Converter:
             self.gpj_files.append(path)
         self._stack.append(path)
         try:
-            self._walk(path, declared, full, below, ref_d, target, macros, is_root, loc)
+            self._walk(path, declared, full, below, ref_d, target, macros, is_root, loc, no_common)
         finally:
             self._stack.pop()
 
-    def _walk(self, path, declared, full, below, ref_d, target, macros, is_root, loc):
+    def default_select_exts(self) -> list[str]:
+        """[Select One] without :select: the assembly file for this target, else C."""
+        t = (self.primary_target or "").lower()
+        if re.search(r"v8|v850|rh850", t):
+            return ["800", "850", "c"]
+        if "arm" in t:
+            return ["arm", "c"]
+        if "ppc" in t:
+            return ["ppc", "c"]
+        return ["c"]
+
+    def list_children(self, path: str) -> list[str]:
+        """Child entry names of a .gpj as written (no conditions evaluated)."""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return []
+        out = []
+        for line in lines:
+            if not line.strip() or line[:1] in " \t" or line.lstrip().startswith("#"):
+                continue
+            s = strip_comment(line).strip()
+            s = re.sub(r"^(\{[^}]*\}\s*)+", "", s)
+            if not s or s.startswith(("[", "-", ":")) or re.match(r"(macro|import)\s", s) \
+                    or re.match(r"\w+\s*(=|\()", s):
+                continue
+            out.append(tokenize(s)[0])
+        return out
+
+    def resolve_reference(self, spec: str, loc: str) -> str | None:
+        """:reference=root;child;...;target: a path through the project tree,
+        from the Top Project, or from the Reference's parent when it starts
+        with '..'."""
+        items = [x.strip() for x in spec.split(";") if x.strip()]
+        if not items:
+            return None
+        top = self._stack[0]
+        if items[0] == "..":
+            chain = list(self._stack)
+        else:
+            chain = [top]
+            if posixpath.basename(items[0].replace("\\", "/")).lower() == posixpath.basename(top).lower():
+                items = items[1:]
+        for it in items:
+            if it == "..":
+                if len(chain) > 1:
+                    chain.pop()
+                continue
+            cur = chain[-1]
+            want = norm(it)
+            hit = next((c for c in self.list_children(cur) if norm(c) == want), None)
+            if hit is None:
+                self.warn(loc, f":reference={spec}: '{it}' is not a child of "
+                               f"{os.path.relpath(cur)}; reference skipped")
+                return None
+            chain.append(resolve_path(hit, posixpath.dirname(cur)))
+        return chain[-1]
+
+    def _walk(self, path, declared, full, below, ref_d, target, macros, is_root, loc, no_common):
         gpj = self.parse(path, macros)
         base = posixpath.dirname(path)
         rel = os.path.relpath(path).replace(os.sep, "/")
@@ -631,16 +995,39 @@ class Converter:
         for t in (declared, gpj.header_type):
             if t:
                 k = TYPE_MAP.get(t.strip().lower())
-                if k in ("program", "library", "shared", "group", "select"):
+                if k in PROJECT_KINDS:
                     kind = k; break
                 self.warn(loc, f"project type [{t}] not supported; treated as [Subproject]")
                 kind = "group"; break
         kind = kind or "group"
-        if kind == "select":
-            self.warn(loc, "[Select One] project: every child is converted; delete the ones you don't build")
+        if declared and gpj.header_type and \
+                TYPE_MAP.get(declared.strip().lower()) != TYPE_MAP.get(gpj.header_type.strip().lower()):
+            self.warn(loc, f"listed as [{declared}] but {rel} declares [{gpj.header_type}]; "
+                           f"using [{declared}] (gbuild requires them to match)")
+
+        if kind == "reference":
+            spec = own_d.reference or ref_d.reference
+            if not spec:
+                self.warn(loc, f"[Reference] {rel} has no :reference option; skipped")
+                return
+            dest = self.resolve_reference(spec, loc)
+            if dest:
+                # Walked after the main tree, so a project that is also listed in its
+                # real place gets that place's macros and options; the reference only
+                # links it. A subtree reached only through a reference inherits nothing.
+                self.pending_refs.append((dest, target, dict(macros), loc))
+            return
+        if kind == "auto":
+            self.warn(loc, f"[Auto Include] {rel} is not supported; list its files explicitly")
+            return
+        if kind == "integrity":
+            self.warn(loc, "[INTEGRITY Application] is converted as a [Subproject]")
             kind = "group"
         if kind == "shared":
             self.warn(loc, "[Shared Object] converted to add_library(SHARED); check the GHS shared-library options")
+        if kind == "relobj":
+            self.warn(loc, "[Relocatable Object] converted to an OBJECT library: its objects are "
+                           "linked directly, without gbuild's partial link")
 
         if is_root:
             self.root_opts = own
@@ -649,12 +1036,12 @@ class Converter:
         else:
             full = full.plus(own)
 
-        if kind in ("program", "library", "shared"):
+        if kind in TARGET_KINDS:
             if target is not None and target.kind == "program" and kind == "program":
                 self.warn(loc, "[Program] nested inside a [Program]; converted as a separate executable")
             existing = self.targets.get(path)
             if existing:
-                if existing.opts.key() != full.key():
+                if not no_common and existing.opts.key() != full.key():
                     self.warn(loc, f"{rel} is referenced more than once with different inherited "
                                    f"options; the first set is used")
                 if target is not None and existing.kind != "program" and existing not in target.deps:
@@ -663,16 +1050,16 @@ class Converter:
             out = own_d.output or ref_d.output
             stem = posixpath.basename(out) if out else os.path.splitext(posixpath.basename(path))[0]
             name = stem
-            if out and kind in ("library", "shared"):
+            if out and kind in LIB_KINDS:
                 name = os.path.splitext(stem)[0]
                 if name.startswith("lib") and len(name) > 3:
                     name = name[3:]
             elif out:
                 name = os.path.splitext(stem)[0]
-            directives = Directives(out, [], own_d.output_dir or ref_d.output_dir,
-                                    ref_d.commands + own_d.commands)
+            directives = Directives(output=out, output_dir=own_d.output_dir or ref_d.output_dir,
+                                    commands=ref_d.commands + own_d.commands)
             t = Target(self.unique_name(self.prefix + name), kind, path, full, directives,
-                       output_file=out)
+                       output_file=out, no_common=no_common)
             self.targets[path] = t
             if target is not None and kind != "program":
                 target.deps.append(t)   # a library inside a target is linked into it
@@ -687,6 +1074,27 @@ class Converter:
                     self.warn(loc, "pre/post-exec commands on a project outside any target are not converted")
             if below is not None:
                 below = below.plus(own)
+            if target is not None and (declared or gpj.header_type or "").strip().lower() == "project" \
+                    and any(self.entry_kind(e.name, e.type, "", e.macros) in ("c", "cxx", "asm")
+                            for e in gpj.entries):
+                self.warn(loc, f"[Project] {rel} inside {target.name}: gbuild does not link a "
+                               "[Project]'s own files into its parent; they are added to "
+                               f"{target.name} as if it were a [Subproject]")
+
+        chosen = None
+        if kind == "select":
+            prio = own_d.select or ref_d.select or self.default_select_exts()
+            srcs = [e for e in gpj.entries
+                    if self.entry_kind(e.name, e.type, "", e.macros) in ("c", "cxx", "asm")]
+            for ext in prio:
+                hit = [e for e in srcs if os.path.splitext(e.name)[1].lstrip(".").lower() == ext]
+                if hit:
+                    chosen = hit[0]
+                    break
+            if chosen is None and srcs:
+                chosen = srcs[0]
+                self.warn(loc, f"[Select One] {rel}: no file matches {','.join(prio)}; "
+                               f"using {chosen.name} (set :select or pass the right primaryTarget)")
 
         def find(name: str, eloc: str, optional: bool = False) -> str | None:
             """Next to the .gpj first, then each :sourceDir, like gbuild's search path.
@@ -704,17 +1112,30 @@ class Converter:
             self.warn(eloc, f"{name} not found (searched {base}"
                             f"{''.join(', ' + d for d in own_d.source_dirs)})")
             return first
+
         for e in gpj.entries:
             eloc = f"{rel}:{e.lineno}"
-            ek = self.entry_kind(e.name, e.type, eloc)
-            if ek == "gpj" or (e.name.lower().endswith(".gpj") and ek in ("group", "program", "library", "shared", "select")):
+            ek = self.entry_kind(e.name, e.type, eloc, e.macros)
+            if ek in ("ignore", "text"):
+                continue
+            if ek == "auto":
+                self.warn(eloc, f"[Auto Include] {e.name} is not supported; list its files explicitly")
+                continue
+            if ek == "raw":
+                self.warn(eloc, f"[Linker Raw File] {e.name} is not converted")
+                continue
+            if ek == "gpj":
                 eo, ed = self.parse_opts(e.tokens, base, e.name)
                 child = find(e.name, eloc, e.optional)
                 if child is None:
                     continue
                 child_full = full.plus(eo)
                 child_below = below.plus(eo) if below is not None else None
-                self.walk(child, e.type, child_full, child_below, ed, target, e.macros, loc=eloc)
+                self.walk(child, e.type, child_full, child_below, ed, target, e.macros, loc=eloc,
+                          no_common=no_common)
+                continue
+            if kind == "select" and ek in ("c", "cxx", "asm") and e is not chosen:
+                self.select_skipped += 1
                 continue
             fpath = find(e.name, eloc, e.optional)
             if fpath is None:
@@ -737,7 +1158,7 @@ class Converter:
                 if target is not None:
                     target.headers.append(fpath)
             elif ek == "ld":
-                if target is None or target.kind == "library":
+                if target is None or target.kind in LIB_KINDS:
                     self.warn(eloc, f"linker directives {e.name} outside a [Program]; ignored")
                 else:
                     target.linker_files.append(fpath)
@@ -746,10 +1167,6 @@ class Converter:
                     self.warn(eloc, f"object/archive {e.name} outside any target; ignored")
                 else:
                     target.link_inputs.append(fpath)
-            elif ek in ("ignore",):
-                continue
-            else:
-                self.warn(eloc, f"{e.name}: unhandled entry type; ignored")
 
 
 # --------------------------------------------------------------------------
@@ -804,7 +1221,7 @@ class Emitter:
         self.block("target_include_directories", f"{tname} {self.vis_inc if vis == 'PRIVATE' else vis}",
                    [self.p(x) for x in o.includes])
         self.block("target_compile_options", f"{tname} {vis}", [q(x) for x in o.compile])
-        if kind != "library" or vis == "INTERFACE":
+        if kind in ("program", "shared", "interface"):
             self.block("target_link_options", f"{tname} {vis}", [q(x) for x in o.link])
             self.block("target_link_directories", f"{tname} {vis}", [self.p(x) for x in o.link_dirs])
         elif o.link or o.link_dirs:
@@ -1018,12 +1435,16 @@ class Emitter:
     def target(self, t: Target, common: str, per_file: dict):
         c = self.c
         self.w("# ------------------------------------------------------------------")
-        label = {"library": "Library", "program": "Program", "shared": "Shared Object"}[t.kind]
+        label = {"library": "Library", "program": "Program", "shared": "Shared Object",
+                 "singleton": "Singleton Library", "relobj": "Relocatable Object"}[t.kind]
         self.w(f"# [{label}] {t.name}  <-  {self.rel(t.gpj)}")
         if t.kind == "program":
             self.w(f"add_executable({t.name})")
         else:
-            self.w(f"add_library({t.name} {'SHARED' if t.kind == 'shared' else 'STATIC'})")
+            ltype = "SHARED" if t.kind == "shared" else "OBJECT" if t.kind in OBJECT_KINDS else "STATIC"
+            if t.kind == "singleton":
+                self.w("# Singleton Library: forced into the executable, so an OBJECT library")
+            self.w(f"add_library({t.name} {ltype})")
             self.w(f"add_library({self.ns}::{t.name} ALIAS {t.name})")
 
         srcs = [self.p(s.path) for s in t.sources] + [self.p(h) for h in t.headers]
@@ -1041,17 +1462,20 @@ class Emitter:
             self.w(f"    PROPERTIES LANGUAGE {self.asm_lang})")
 
         props = []
-        if t.output_file:
+        if t.output_file and t.kind not in OBJECT_KINDS:
             stem, ext = os.path.splitext(posixpath.basename(t.output_file))
             props += ['PREFIX ""', f"OUTPUT_NAME {cm_str(stem)}", f"SUFFIX {cm_str(ext)}"]
-        if t.directives.output_dir:
+        if t.directives.output_dir and t.kind not in OBJECT_KINDS:
             d = self.p(t.directives.output_dir)
             prop = "RUNTIME_OUTPUT_DIRECTORY" if t.kind == "program" else "ARCHIVE_OUTPUT_DIRECTORY"
             props.append(f"{prop} {d}")
         if props:
             self.w(f"set_target_properties({t.name} PROPERTIES {' '.join(props)})")
 
-        self.w(f"target_link_libraries({t.name} PRIVATE {common})")
+        if t.no_common:
+            self.w(f"# From a [Reference]: inherits no project options, so not linked to {common}")
+        else:
+            self.w(f"target_link_libraries({t.name} PRIVATE {common})")
         # target-level options = everything inherited minus the root project's
         o = Opts(*(getattr(t.opts, f)[len(getattr(c.root_opts, f)):]
                    if getattr(t.opts, f)[:len(getattr(c.root_opts, f))] == getattr(c.root_opts, f)
@@ -1062,9 +1486,9 @@ class Emitter:
         # A static library never links, so -l/-L it inherits (e.g. from a Program
         # that contains it) mean nothing in gbuild; only its child libraries and
         # archives listed as entries are passed on.
-        libs = [d.name for d in t.deps] + self.link_items(o if t.kind != "library" else Opts(),
+        libs = [d.name for d in t.deps] + self.link_items(o if t.kind in ("program", "shared") else Opts(),
                                                           t.link_inputs)
-        if t.kind != "library":
+        if t.kind in ("program", "shared"):
             self.block("target_link_libraries", f"{t.name} PRIVATE", libs)
             lds = t.linker_files + o.linker_files
             if lds:
@@ -1168,6 +1592,9 @@ def main(argv=None) -> int:
                          "(default: CMakeLists.txt in the current directory)")
     ap.add_argument("-m", "--macro", action="append", default=[], metavar="NAME=VALUE",
                     help="define a gbuild macro (for $NAME and #if); repeatable")
+    ap.add_argument("--config", metavar="NAME",
+                    help="build configuration to use, by defineConfig descriptive or short name "
+                         "(default: the first one, like gbuild)")
     ap.add_argument("--namespace", default="ghs",
                     help="ALIAS namespace and name of the common options target (default: ghs)")
     ap.add_argument("--prefix", default="", help="prefix for every generated target name")
@@ -1208,7 +1635,13 @@ def main(argv=None) -> int:
 
     conv = Converter(macros, use_env=not a.no_env)
     conv.prefix = a.prefix
+    conv.want_config = a.config
     conv.run(a.gpj)
+    if a.config and conv.current_config is None:
+        have = ", ".join(f"{d} ({s})" for d, s in conv.configs) or "none"
+        print(f"error: no build configuration named {a.config}; defineConfig entries: {have}",
+              file=sys.stderr)
+        return 1
     em = Emitter(conv, a.output, a.namespace, a.asm_language, a.public_includes, a.absolute,
                  a.configure_depends, a.standalone is not None, a.standalone or "")
     files = em.emit_split() if a.split else {norm(os.path.abspath(a.output)): em.emit()}
@@ -1259,6 +1692,15 @@ def main(argv=None) -> int:
         if conv.optional_missing:
             print(f"  {len(conv.optional_missing)} {{optional}} entries not present, skipped: " +
                   "; ".join(conv.optional_missing), file=err)
+        if conv.current_config:
+            desc = next(d for d, s in conv.configs if s == conv.current_config)
+            print(f"  build configuration: {desc} ({conv.current_config})"
+                  + ("" if a.config else "  [first defineConfig; choose with --config]"), file=err)
+        if conv.select_skipped:
+            print(f"  [Select One]: {conv.select_skipped} alternative source files not used", file=err)
+        if conv.approx:
+            print("  {command=}/{filetype=} conditions kept without checking: " +
+                  ", ".join(f"{{{k}=}} x{v}" for k, v in conv.approx.items()), file=err)
         if conv._unknown_quals:
             print("  unsupported {qualifiers} (lines kept): " +
                   ", ".join(f"{{{k}}} x{v}" for k, v in conv._unknown_quals.items()), file=err)
