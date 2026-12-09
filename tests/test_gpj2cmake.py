@@ -577,11 +577,12 @@ def test_toolchain_macros(tmp):
                  '"${GHS_TOOLS_DIR}/include"',                   # from CMAKE_C_COMPILER
                  '"${CMAKE_CURRENT_LIST_DIR}/../inc"',           # $TOP is the project: relative
                  '"BOARD=${BOARD}"',                             # non-path value stays a variable
-                 'get_filename_component(GHS_TOOLS_DIR "${CMAKE_C_COMPILER}" DIRECTORY)',
+                 'find_program(GPJ2CMAKE_GBUILD NAMES gbuild HINTS "${_gpj2cmake_cc_dir}")',
                  'set(GHS_RTOS_BASE "${GHS_OS_DIR}" CACHE STRING',
                  'set(BOARD "sim800" CACHE STRING'):
         assert want in text, want + "\n---\n" + text
-    assert g not in text, text                                   # no baked install paths
+    baked = [ln for ln in text.splitlines() if g in ln and not ln.startswith("    set(GHS_TOOLS_DIR")]
+    assert not baked, baked                    # install paths only as the last fallback
 
     # without a toolchain file, gbuild on PATH still gives GHS_TOOLS_DIR
     r = subprocess.run([sys.executable, TOOL, os.path.join(proj, "default.gpj"), "-o", out,

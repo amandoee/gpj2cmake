@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -271,6 +271,9 @@ FUNC_RE = re.compile(r"\$\{%(\w+)\(([^()]*)\)\}|%(expand_path|option_value)\(([^
 # Absolute paths that came from the toolchain file, the environment or PATH:
 # written back as ${NAME} so CMake decides them when it runs. Set by Emitter.
 VAR_PATHS: list = []   # (compiled regex, NAME), longest value first
+
+
+TOOLS_MACROS = ("GHS_TOOLS_DIR", "__TOOLS_DIR__")   # gbuild's own folder
 
 
 def to_vars(s: str) -> str:
@@ -1524,10 +1527,38 @@ class Emitter:
                 self.w(f"enable_language({lang})")
         self.w()
 
-        if c.used_ext:
+        # GHS_TOOLS_DIR: gbuild's own folder. Always looked up when CMake runs,
+        # whether or not it was known when converting.
+        tools = [n for n in TOOLS_MACROS if n in c.used_ext or n in c.unresolved]
+        if tools:
+            self.w("# gbuild defines GHS_TOOLS_DIR as its own folder. Unless your toolchain file")
+            self.w("# or -D sets it: the environment variable, else the folder of gbuild next to")
+            self.w("# the compiler or on PATH, else the folder found when converting.")
+            for name in tools:
+                self.w(f"if(NOT DEFINED {name} AND DEFINED ENV{{{name}}})")
+                self.w(f'  file(TO_CMAKE_PATH "$ENV{{{name}}}" {name})')
+                self.w("endif()")
+                self.w(f"if(NOT DEFINED {name})")
+                self.w('  get_filename_component(_gpj2cmake_cc_dir "${CMAKE_C_COMPILER}" DIRECTORY)')
+                self.w('  find_program(GPJ2CMAKE_GBUILD NAMES gbuild HINTS "${_gpj2cmake_cc_dir}")')
+                self.w("  if(GPJ2CMAKE_GBUILD)")
+                self.w(f'    get_filename_component({name} "${{GPJ2CMAKE_GBUILD}}" DIRECTORY)')
+                if name in c.used_ext:
+                    v = c.used_ext[name][0].replace("\\", "/").replace('"', '\\"')
+                    self.w("  else()")
+                    self.w(f'    set({name} "{v}")')
+                self.w("  endif()")
+                self.w("endif()")
+                self.w(f'if("${{{name}}}" STREQUAL "")')
+                self.w(f'  message(WARNING "gbuild macro {name} is empty: put gbuild on PATH or set -D{name}=...")')
+                self.w("endif()")
+            self.w()
+
+        others = {k: v for k, v in c.used_ext.items() if k not in TOOLS_MACROS}
+        if others:
             self.w("# gbuild macros taken from outside the .gpj files when converting. Paths")
             self.w("# under them are written as ${NAME}; set them in your toolchain file or with -D.")
-            for name, (value, src, default) in c.used_ext.items():
+            for name, (value, src, default) in others.items():
                 self.w(f"if(NOT DEFINED {name})")
                 if default.startswith("@DIR:"):
                     var = default[5:]
@@ -1538,10 +1569,11 @@ class Emitter:
                 self.w("endif()")
             self.w()
 
-        if c.unresolved:
+        unresolved = {k: v for k, v in c.unresolved.items() if k not in TOOLS_MACROS}
+        if unresolved:
             self.w("# gbuild macros that were not defined in the .gpj files or with -m.")
             self.w("# They default to the environment variable of the same name.")
-            for name, loc in c.unresolved.items():
+            for name, loc in unresolved.items():
                 self.w(f"if(NOT DEFINED {name})")
                 self.w(f'  set({name} "$ENV{{{name}}}" CACHE STRING "gbuild macro ${name} (first used at {cm_escape(loc)})")')
                 self.w("endif()")

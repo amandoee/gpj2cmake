@@ -97,6 +97,10 @@ the files under them can't be found. Besides `-m NAME=VALUE`, macros come from:
 2. environment variables of the same name
 3. `GHS_TOOLS_DIR` = the folder of `gbuild` on `PATH`, as gbuild defines it
 
+`GHS_TOOLS_DIR` is also looked up every time CMake runs, unless the toolchain
+file or `-D` sets it: the environment variable, else the folder of `gbuild`
+next to `CMAKE_C_COMPILER` or on `PATH`, else the folder found when converting.
+
 Macros defined in the `.gpj` files and `-m` win over these. Paths outside your
 project that came from these sources are written as `${NAME}` (for example
 `${GHS_RTOS_BASE}/bsp/kernel/k.c`), with an `if(NOT DEFINED NAME)` fallback, so
