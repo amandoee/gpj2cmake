@@ -30,7 +30,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -467,6 +467,7 @@ class Converter:
         self.used_ext: dict[str, tuple] = {}
         self._expanding: set[str] = set()
         self.spaced: dict[str, int] = {}          # '-opt value' options seen
+        self.os_dir: tuple[str, str] | None = None  # (INTEGRITY folder, where from)
         self.stray: dict[str, int] = {}           # words in options that follow no option
         self._noted: set[str] = set()
 
@@ -1186,6 +1187,32 @@ class Converter:
                 continue
             self.walk(dest, None, Opts(), Opts() if target is not None else None, Directives(),
                       target, macros, loc=loc, no_common=True)
+        self.os_dir = self.find_os_dir()
+
+    def find_os_dir(self) -> tuple[str, str] | None:
+        """The INTEGRITY folder for -os_dir, found when converting: GHS_OS_DIR
+        from the toolchain file or the environment, else the last int* folder
+        in GHS_OS_ROOT, next to the compiler's folder, or in C:/ghs (/usr/ghs)."""
+        for val, src in ((self.toolchain.get("GHS_OS_DIR", (None,))[0], "toolchain GHS_OS_DIR"),
+                         (os.environ.get("GHS_OS_DIR"), "environment GHS_OS_DIR")):
+            if val and os.path.isdir(val):
+                return norm(os.path.abspath(val)), src
+        roots = []
+        if self.toolchain.get("GHS_OS_ROOT"):
+            roots.append((self.toolchain["GHS_OS_ROOT"][0], "GHS_OS_ROOT"))
+        tools = (self.toolchain.get("GHS_TOOLS_DIR") or self.detected.get("GHS_TOOLS_DIR") or (None,))[0]
+        if tools:
+            roots.append((os.path.dirname(tools.rstrip("/\\")), "next to the compiler folder"))
+        roots.append(("C:/ghs" if os.name == "nt" else "/usr/ghs", "default GHS folder"))
+        for root, src in roots:
+            try:
+                names = sorted(n for n in os.listdir(root) if n.lower().startswith("int")
+                               and os.path.isdir(os.path.join(root, n)))
+            except OSError:
+                continue
+            if names:
+                return norm(os.path.join(root, names[-1])), f"last int* folder in {norm(root)}, {src}"
+        return None
 
     def walk(self, path, declared, full: Opts, below: Opts | None, ref_d: Directives,
              target: Target | None, macros: dict, is_root=False, loc="", no_common=False,
@@ -1755,7 +1782,9 @@ class Emitter:
         project from GHS_OS_DIR, but CMake looks only for folders named like
         int1144: for C:/ghs/int178 it writes -os_dir "GHS_OS_DIR-NOT-SPECIFIED"."""
         tree = self.tree_os_dir()
+        found = self.c.os_dir
         int_cc = 'CMAKE_C_COMPILER MATCHES "int[^/]*$" OR CMAKE_CXX_COMPILER MATCHES "int[^/]*$"'
+        placeholder = 'GHS_OS_DIR STREQUAL "GHS_OS_DIR-NOT-SPECIFIED"'
         self.w("# INTEGRITY folder for -os_dir. CMake looks only for folders named like")
         self.w("# int1144 (not int178); set GHS_OS_DIR in your toolchain file to choose it.")
         self.w("if(NOT GPJ2CMAKE_OS_DIR)")
@@ -1767,28 +1796,44 @@ class Emitter:
         else:
             self.w('  elseif(DEFINED ENV{GHS_OS_DIR} AND IS_DIRECTORY "$ENV{GHS_OS_DIR}")')
             self.w('    file(TO_CMAKE_PATH "$ENV{GHS_OS_DIR}" GPJ2CMAKE_OS_DIR)')
-            self.w(f"  elseif({int_cc})")
-            self.w("    if(GHS_OS_ROOT)")
-            self.w('      set(_gpj2cmake_root "${GHS_OS_ROOT}")')
-            self.w("    elseif(CMAKE_HOST_WIN32)")
-            self.w('      set(_gpj2cmake_root "C:/ghs")')
-            self.w("    else()")
-            self.w('      set(_gpj2cmake_root "/usr/ghs")')
-            self.w("    endif()")
-            self.w('    file(GLOB _gpj2cmake_int LIST_DIRECTORIES true "${_gpj2cmake_root}/int*")')
-            self.w("    foreach(_d IN LISTS _gpj2cmake_int)")
-            self.w('      if(IS_DIRECTORY "${_d}")')
-            self.w('        set(GPJ2CMAKE_OS_DIR "${_d}")   # the last one in name order')
+            self.w(f"  elseif({placeholder} OR {int_cc})")
+            self.w("    # the last int* folder in GHS_OS_ROOT, next to the compiler's folder, or in C:/ghs")
+            self.w('    get_filename_component(_gpj2cmake_cc_dir "${CMAKE_C_COMPILER}" DIRECTORY)')
+            self.w('    get_filename_component(_gpj2cmake_cc_up "${_gpj2cmake_cc_dir}" DIRECTORY)')
+            self.w('    foreach(_gpj2cmake_root "${GHS_OS_ROOT}" "${_gpj2cmake_cc_up}" "C:/ghs" "/usr/ghs")')
+            self.w('      if(NOT GPJ2CMAKE_OS_DIR AND IS_DIRECTORY "${_gpj2cmake_root}")')
+            self.w('        file(GLOB _gpj2cmake_int LIST_DIRECTORIES true "${_gpj2cmake_root}/int*" "${_gpj2cmake_root}/INT*")')
+            self.w("        list(SORT _gpj2cmake_int)")
+            self.w("        foreach(_d IN LISTS _gpj2cmake_int)")
+            self.w('          if(IS_DIRECTORY "${_d}")')
+            self.w('            set(GPJ2CMAKE_OS_DIR "${_d}")   # the last one in name order')
+            self.w("          endif()")
+            self.w("        endforeach()")
             self.w("      endif()")
             self.w("    endforeach()")
+            if found and not found[1].endswith("GHS_OS_DIR"):   # those are read above
+                v = found[0].replace('"', '\\"')
+                self.w("    if(NOT GPJ2CMAKE_OS_DIR)")
+                self.w(f'      set(GPJ2CMAKE_OS_DIR "{v}")   # found when converting: {found[1]}')
+                self.w("    endif()")
         self.w("  endif()")
         self.w("endif()")
-        self.w('if(CMAKE_GENERATOR MATCHES "^Green Hills" AND GPJ2CMAKE_OS_DIR')
-        self.w('   AND NOT (GHS_OS_DIR AND IS_DIRECTORY "${GHS_OS_DIR}"))')
+        self.w("if(GPJ2CMAKE_OS_DIR)")
+        self.w('  message(STATUS "gpj2cmake: INTEGRITY folder (-os_dir): ${GPJ2CMAKE_OS_DIR}")')
+        self.w("endif()")
+        self.w('if(CMAKE_GENERATOR MATCHES "^Green Hills" AND NOT (GHS_OS_DIR AND IS_DIRECTORY "${GHS_OS_DIR}")')
+        self.w('   AND NOT GHS_OS_DIR STREQUAL "IGNORE")')
         self.w("  # The generator writes -os_dir from GHS_OS_DIR into the top project, which")
         self.w("  # every target inherits; replace CMake's placeholder with the folder found.")
-        self.w('  message(STATUS "gpj2cmake: GHS_OS_DIR was \'${GHS_OS_DIR}\'; using ${GPJ2CMAKE_OS_DIR}")')
-        self.w('  set(GHS_OS_DIR "${GPJ2CMAKE_OS_DIR}" CACHE PATH "GHS platform OS directory" FORCE)')
+        self.w("  if(GPJ2CMAKE_OS_DIR)")
+        self.w('    message(STATUS "gpj2cmake: GHS_OS_DIR was \'${GHS_OS_DIR}\'; set to ${GPJ2CMAKE_OS_DIR}")')
+        self.w('    set(GHS_OS_DIR "${GPJ2CMAKE_OS_DIR}" CACHE PATH "GHS platform OS directory" FORCE)')
+        self.w("  else()")
+        self.w('    message(FATAL_ERROR "gpj2cmake: GHS_OS_DIR is \'${GHS_OS_DIR}\' and no INTEGRITY folder "')
+        self.w('      "was found, so gbuild would report \\"Required option(s) missing: -os_dir\\". "')
+        self.w('      "Add set(GHS_OS_DIR \\"C:/ghs/int178\\") (your INTEGRITY folder) to your toolchain "')
+        self.w('      "file, or pass -DGHS_OS_DIR=..., and configure a new build folder.")')
+        self.w("  endif()")
         self.w("endif()")
         if not tree:
             self.w(f'if(NOT CMAKE_GENERATOR MATCHES "^Green Hills" AND ({int_cc}))')
@@ -1799,12 +1844,6 @@ class Emitter:
             self.w('    message(WARNING "gpj2cmake: no INTEGRITY folder found for -os_dir; set GHS_OS_DIR")')
             self.w("  endif()")
             self.w("endif()")
-        self.w('if(CMAKE_GENERATOR MATCHES "^Green Hills" AND NOT GPJ2CMAKE_OS_DIR')
-        self.w('   AND NOT (GHS_OS_DIR AND IS_DIRECTORY "${GHS_OS_DIR}") AND NOT GHS_OS_DIR STREQUAL "IGNORE")')
-        self.w('  message(WARNING "gpj2cmake: GHS_OS_DIR (\'${GHS_OS_DIR}\') is not a folder and no INTEGRITY "')
-        self.w('                  "folder was found: set GHS_OS_DIR in your toolchain file, or gbuild "')
-        self.w('                  "reports \\"Required option(s) missing: -os_dir\\"")')
-        self.w("endif()")
         self.w()
 
     def per_file_block(self, per_file: dict):
@@ -2262,6 +2301,8 @@ def main(argv=None) -> int:
         if conv.approx:
             print("  {command=}/{filetype=} conditions kept without checking: " +
                   ", ".join(f"{{{k}=}} x{v}" for k, v in conv.approx.items()), file=err)
+        if conv.os_dir:
+            print(f"  INTEGRITY folder for -os_dir: {conv.os_dir[0]}  (from {conv.os_dir[1]})", file=err)
         if conv.spaced:
             print("  options given their value as the next word (kept together): " +
                   ", ".join(f"{k} x{v}" for k, v in sorted(conv.spaced.items())), file=err)

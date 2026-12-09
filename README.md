@@ -146,10 +146,13 @@ but CMake only finds folders named like `int1144`. For `C:/ghs/int178` it writes
 1. `GHS_OS_DIR`, if it is a folder (best: set it in your toolchain file);
 2. the `-os_dir` of the top-level `.gpj`, if it has one;
 3. the `GHS_OS_DIR` environment variable;
-4. the last `int*` folder under `GHS_OS_ROOT` (default `C:/ghs`), for an INTEGRITY compiler (`ccint*`).
+4. the last `int*` folder in `GHS_OS_ROOT`, in the folder above the compiler's folder,
+   or in `C:/ghs` (`/usr/ghs`);
+5. the folder gpj2cmake found the same way when converting (its summary prints it).
 
-With the Green Hills MULTI generator it replaces CMake's placeholder in `GHS_OS_DIR`
-(a status line says so). With other generators it adds `-os_dir` to every target
+CMake prints `gpj2cmake: INTEGRITY folder (-os_dir): ...` when it configures. With the
+Green Hills MULTI generator it replaces CMake's placeholder in `GHS_OS_DIR`, and stops
+with an error naming the fix if no folder is found. With other generators it adds `-os_dir` to every target
 if the `.gpj` files have none. Check `GHS_BSP_NAME` too: CMake defaults it to
 `sim<arch>` and writes `-bsp` into the top project.
 
