@@ -496,6 +496,41 @@ def test_manual_constructs(tmp):
     print("ok  manual constructs (appendix C)")
 
 
+def test_source_dir_search(tmp):
+    """:sourceDir is inherited from parent projects; one with an unresolved
+    macro is reported, together with where the file really is."""
+    root = os.path.join(tmp, "srcdir")
+    common = {
+        "bsp/bsp.gpj": "#!gbuild\n[Subproject]\nINTEGRITY_BSP.gpj\n",
+        "bsp/kernel/INTEGRITY_BSP.gpj": "#!gbuild\n[Library]\nk.c\n",
+        "bsp/kernel/k.c": "",
+    }
+    # 1) set on the Top Project, used two levels down
+    a = os.path.join(root, "a")
+    for k, v in common.items():
+        write(a, k, v)
+    write(a, "default.gpj", "#!gbuild\n[Project]\n :sourceDir=bsp/kernel\nbsp/bsp.gpj\n")
+    text, err = convert(os.path.join(a, "default.gpj"), os.path.join(a, "out.txt"))
+    assert "not found" not in err, err
+    assert "bsp/kernel/k.c" in text and "add_library(INTEGRITY_BSP STATIC)" in text, text
+
+    # 2) the path uses a macro nobody defined
+    b = os.path.join(root, "b")
+    for k, v in common.items():
+        write(b, k, v)
+    write(b, "default.gpj", "#!gbuild\n[Project]\n :sourceDirNonRelative=$TOP/bsp/kernel\nbsp/bsp.gpj\n")
+    _, err = convert(os.path.join(b, "default.gpj"), os.path.join(b, "out.txt"), "--no-env")
+    assert "INTEGRITY_BSP.gpj not found" in err, err
+    assert ":sourceDir=$TOP/bsp/kernel" in err, err
+    assert "bsp/kernel/INTEGRITY_BSP.gpj" in err.split("exists at", 1)[1], err
+    assert "$TOP: first used at" in err, err
+    # ... and -m fixes it
+    text, err = convert(os.path.join(b, "default.gpj"), os.path.join(b, "out.txt"), "--no-env",
+                        "-m", "TOP=" + b.replace(os.sep, "/"))
+    assert "not found" not in err and "bsp/kernel/k.c" in text, err
+    print("ok  :sourceDir inheritance and not-found hints")
+
+
 def have_build_tools():
     return shutil.which("cmake") and shutil.which("ninja") and shutil.which("gcc")
 
@@ -591,6 +626,7 @@ if __name__ == "__main__":
     try:
         test_ghs_text(tmp)
         test_manual_constructs(tmp)
+        test_source_dir_search(tmp)
         test_sample_build(tmp)
         test_split(tmp)
     finally:

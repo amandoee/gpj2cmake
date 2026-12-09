@@ -26,10 +26,11 @@ import argparse
 import os
 import posixpath
 import re
+import shutil
 import sys
 from dataclasses import dataclass, field
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 SENT = "\x00"  # wraps unresolved macro names: \x00NAME\x00 -> ${NAME} in CMake
 
@@ -130,6 +131,11 @@ def resolve_path(p: str, base: str) -> str:
     if p.startswith(SENT) or is_abs(p):
         return norm(p) if not p.startswith(SENT) else p
     return norm(posixpath.join(base, p))
+
+
+def show_macros(s: str) -> str:
+    """An internal path with unresolved macros, as the user wrote it ($NAME)."""
+    return re.sub(SENT + r"(\w+)" + SENT, r"$\1", s)
 
 
 def strip_comment(s: str) -> str:
@@ -297,6 +303,8 @@ class Converter:
         self.approx: dict[str, int] = {}         # {command=}/{filetype=} kept as-is
         self.select_skipped = 0
         self.pending_refs: list[tuple] = []
+        self._file_index: dict[str, dict] = {}
+        self.autodetected: dict[str, str] = {}
         self._noted: set[str] = set()
 
     # ---- diagnostics
@@ -897,6 +905,14 @@ class Converter:
     def run(self, top: str):
         top = norm(os.path.abspath(top))
         self.top_dir = posixpath.dirname(top)
+        # gbuild defines GHS_TOOLS_DIR (and __TOOLS_DIR__) as its own install folder
+        gb = shutil.which("gbuild")
+        if gb:
+            tools = norm(os.path.dirname(os.path.abspath(gb)))
+            for name in ("GHS_TOOLS_DIR", "__TOOLS_DIR__"):
+                if name not in self.cli_macros and not (self.use_env and name in os.environ):
+                    self.cli_macros[name] = tools
+                    self.autodetected[name] = tools
         self.walk(top, None, Opts(), None, Directives(), None, dict(self.cli_macros),
                   is_root=True, loc=os.path.relpath(top).replace(os.sep, "/"))
         while self.pending_refs:
@@ -910,7 +926,8 @@ class Converter:
                       target, macros, loc=loc, no_common=True)
 
     def walk(self, path, declared, full: Opts, below: Opts | None, ref_d: Directives,
-             target: Target | None, macros: dict, is_root=False, loc="", no_common=False):
+             target: Target | None, macros: dict, is_root=False, loc="", no_common=False,
+             src_dirs: tuple = ()):
         path = norm(path)
         if path in self._stack:
             self.warn(loc, f"recursive reference to {os.path.relpath(path)}; skipped")
@@ -922,9 +939,41 @@ class Converter:
             self.gpj_files.append(path)
         self._stack.append(path)
         try:
-            self._walk(path, declared, full, below, ref_d, target, macros, is_root, loc, no_common)
+            self._walk(path, declared, full, below, ref_d, target, macros, is_root, loc, no_common,
+                       src_dirs)
         finally:
             self._stack.pop()
+
+    def find_elsewhere(self, name: str, roots: list) -> list[str]:
+        """Files called like `name` below the given folders (a few levels deep),
+        only to make a 'not found' warning say where the file actually is."""
+        if SENT in name:
+            return []
+        want = posixpath.basename(name.replace("\\", "/")).lower()
+        hits = []
+        for root in roots:
+            if not root or SENT in root:
+                continue
+            idx = self._file_index.get(root)
+            if idx is None:
+                idx = {}
+                seen = 0
+                base_depth = root.rstrip("/").count("/")
+                for dirpath, dirnames, filenames in os.walk(root):
+                    dp = dirpath.replace(os.sep, "/")
+                    if dp.count("/") - base_depth >= 4:
+                        dirnames[:] = []
+                    dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                    for f in filenames:
+                        idx.setdefault(f.lower(), []).append(norm(posixpath.join(dp, f)))
+                    seen += len(filenames)
+                    if seen > 100000:
+                        break
+                self._file_index[root] = idx
+            for h in idx.get(want, []):
+                if h not in hits:
+                    hits.append(h)
+        return hits
 
     def default_select_exts(self) -> list[str]:
         """[Select One] without :select: the assembly file for this target, else C."""
@@ -985,7 +1034,8 @@ class Converter:
             chain.append(resolve_path(hit, posixpath.dirname(cur)))
         return chain[-1]
 
-    def _walk(self, path, declared, full, below, ref_d, target, macros, is_root, loc, no_common):
+    def _walk(self, path, declared, full, below, ref_d, target, macros, is_root, loc, no_common,
+              src_dirs=()):
         gpj = self.parse(path, macros)
         base = posixpath.dirname(path)
         rel = os.path.relpath(path).replace(os.sep, "/")
@@ -1096,21 +1146,38 @@ class Converter:
                 self.warn(loc, f"[Select One] {rel}: no file matches {','.join(prio)}; "
                                f"using {chosen.name} (set :select or pass the right primaryTarget)")
 
+        # :sourceDir is a Builder option, so it is inherited: this file's own,
+        # then the ones on its entry line, then those of the projects above it.
+        search = []
+        for d in own_d.source_dirs + ref_d.source_dirs + list(src_dirs):
+            if d not in search:
+                search.append(d)
+
         def find(name: str, eloc: str, optional: bool = False) -> str | None:
             """Next to the .gpj first, then each :sourceDir, like gbuild's search path.
             None for an {optional} entry that does not exist."""
             first = resolve_path(name, base)
             if first.startswith(SENT) or os.path.exists(first):
                 return first
-            for d in own_d.source_dirs:
+            for d in search:
+                if SENT in d:
+                    continue
                 cand = resolve_path(name, d)
                 if os.path.exists(cand):
                     return cand
             if optional:
                 self.optional_missing.append(f"{eloc}: {name}")
                 return None
-            self.warn(eloc, f"{name} not found (searched {base}"
-                            f"{''.join(', ' + d for d in own_d.source_dirs)})")
+            looked = [base] + [d for d in search if SENT not in d]
+            msg = f"{name} not found (searched {', '.join(looked)})"
+            blind = [show_macros(d) for d in search if SENT in d]
+            if blind:
+                msg += (f"; not searched because of unresolved macros: :sourceDir="
+                        + ", :sourceDir=".join(blind) + " (pass them with -m NAME=VALUE)")
+            elsewhere = self.find_elsewhere(name, [base, self.top_dir])
+            if elsewhere:
+                msg += "; a file of that name exists at " + ", ".join(elsewhere[:3])
+            self.warn(eloc, msg)
             return first
 
         for e in gpj.entries:
@@ -1129,10 +1196,16 @@ class Converter:
                 child = find(e.name, eloc, e.optional)
                 if child is None:
                     continue
+                if SENT in child:
+                    self.warn(eloc, f"{show_macros(child)} skipped: its path uses an unresolved macro "
+                                    "(pass it with -m NAME=VALUE)")
+                    continue
+                if not os.path.isfile(child):
+                    continue            # find() already said so
                 child_full = full.plus(eo)
                 child_below = below.plus(eo) if below is not None else None
                 self.walk(child, e.type, child_full, child_below, ed, target, e.macros, loc=eloc,
-                          no_common=no_common)
+                          no_common=no_common, src_dirs=tuple(search))
                 continue
             if kind == "select" and ek in ("c", "cxx", "asm") and e is not chosen:
                 self.select_skipped += 1
@@ -1677,8 +1750,14 @@ def main(argv=None) -> int:
         print(f"gpj2cmake: {len(conv.gpj_files)} .gpj files -> {len(libs)} libraries, "
               f"{len(progs)} programs, "
               f"{sum(len(t.sources) for t in conv.targets.values())} sources -> {a.output}", file=err)
+        for name, val in conv.autodetected.items():
+            print(f"  {name}={val}  (folder of gbuild on PATH, as gbuild defines it)", file=err)
         if conv.unresolved:
             print(f"  unresolved macros (now CMake variables): {', '.join(conv.unresolved)}", file=err)
+            for name, where in conv.unresolved.items():
+                print(f"    ${name}: first used at {where}", file=err)
+            print("    Macros in :sourceDir or .gpj paths must be known now: pass -m NAME=VALUE "
+                  "(or set the environment variable) and convert again.", file=err)
         if conv.dropped:
             print("  gbuild-only settings dropped: " +
                   ", ".join(f"{k} x{v}" for k, v in sorted(conv.dropped.items())), file=err)
